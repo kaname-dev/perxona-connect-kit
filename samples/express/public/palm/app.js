@@ -1,17 +1,14 @@
 /**
- * Palm Companion — AR手のひらアシスタント (Stage A + B + C)
+ * Palm Companion — AR手のひらアシスタント
  *
- * - Built-in Perxona Connect Kit catalog avatar + transparent background scene
- * - Rear camera (`getUserMedia`) fullscreen background (strictly in-browser)
- * - MediaPipe Hand Landmarker (`@mediapipe/tasks-vision`) for palm position, scale,
- *   and 3D hand-tilt (`worldLandmarks` → `setCameraOrbit` yaw/pitch/roll) so the
- *   avatar follows the hand's 3D tilt rather than tilting awkwardly with the camera
- * - Grounded contact shadow + drop shadow for 3D depth on the palm
- * - Server-managed chatbot (`POST /api/palm/chat`) so chat & speech work out of the box
+ * - Minimal AR UI with Google Material Symbols
+ * - Manual palm-tilt calibration (zeroes current hand orientation)
+ * - Continuous live voice conversation (pauses mic while speaking, auto-resumes after)
+ * - No auto-greeting on launch; speaks only when the user talks/types
+ * - ElevenLabs TTS (`POST /api/tts` + `presentWithAudio`) with Perxona TTS fallback
  */
 
 /** @typedef {import('@perxona/presenter-types').PresenterStatusEvent} PresenterStatusEvent */
-/** @typedef {import('@perxona/presenter-types').PerformanceStateEvent} PerformanceStateEvent */
 
 // ── DOM refs ───────────────────────────────────────────────────────────────
 
@@ -25,19 +22,11 @@ const avatarLayer = document.getElementById("avatar-layer");
 const avatarRig = document.getElementById("avatar-rig");
 const palmShadow = document.getElementById("palm-shadow");
 const palmGuide = document.getElementById("palm-guide");
+const toastEl = document.getElementById("toast");
 
-const startOverlay = document.getElementById("start-overlay");
-const startBtn = /** @type {HTMLButtonElement} */ (
-  document.getElementById("start-btn")
-);
-const startHint = document.getElementById("start-hint");
-const prereqNotice = document.getElementById("prereq-notice");
-
-const statusDot = document.getElementById("status-dot");
-const statusBadge = document.getElementById("status-badge");
-const emotionBadge = document.getElementById("emotion-badge");
-const arModeBtn = /** @type {HTMLButtonElement} */ (
-  document.getElementById("ar-mode-btn")
+const topActions = document.getElementById("top-actions");
+const calibrateBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("calibrate-btn")
 );
 const cameraFlipBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("camera-flip-btn")
@@ -45,6 +34,12 @@ const cameraFlipBtn = /** @type {HTMLButtonElement} */ (
 const endSessionBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("end-session-btn")
 );
+
+const startOverlay = document.getElementById("start-overlay");
+const startBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("start-btn")
+);
+const startHint = document.getElementById("start-hint");
 
 const chatHud = document.getElementById("chat-hud");
 const chatLog = document.getElementById("chat-log");
@@ -60,6 +55,7 @@ const sendBtn = /** @type {HTMLButtonElement} */ (
 const micBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("mic-btn")
 );
+const micIcon = document.getElementById("mic-icon");
 const stopBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("stop-btn")
 );
@@ -81,7 +77,6 @@ const RIG_ANCHOR_X = RIG_WIDTH * 0.5;
 const RIG_ANCHOR_Y = RIG_HEIGHT * 0.76;
 const PALM_LOST_GRACE_MS = 220;
 
-// 3D Camera Orbit defaults: pulled back enough so full head-to-toe fits cleanly
 const BASE_ORBIT = {
   target: { bone: "hips" },
   distance: 3.15,
@@ -96,9 +91,6 @@ const CREDIT_EXHAUSTED_CODE = 1003;
 const NO_SUBSCRIPTION_CODE = 14005;
 const MAX_HISTORY_TURNS = 20;
 
-const GREETING =
-  "やっほー！手のひらの上でいつでも話聞くよ。今日はどんな感じ？";
-
 // ── App state ──────────────────────────────────────────────────────────────
 
 let appConfig = null;
@@ -108,9 +100,13 @@ let presenterReady = false;
 let isLaunching = false;
 let isAwaitingReply = false;
 let isSpeaking = false;
-let isListening = false;
 
-// Camera & AR tracking state
+// Live voice conversation state
+let liveVoiceEnabled = false;
+let isListening = false;
+let resumeMicTimer = null;
+
+// Camera, AR & calibration state
 let cameraStream = null;
 let facingMode = "environment";
 let handLandmarker = null;
@@ -122,6 +118,11 @@ let lastPalmSeenAt = 0;
 let palmVisible = false;
 let lastOrbitSentAt = 0;
 let lastOrbitValues = { yaw: BASE_ORBIT.yaw, pitch: BASE_ORBIT.pitch, roll: 0 };
+
+// Raw hand orientation & manual calibration zero-point
+let lastRawOrbit = null;
+let calibrationOffset = { yaw: 0, pitch: 0, roll: 0 };
+let toastTimer = null;
 
 /** @type {{ role: "user" | "assistant", text: string }[]} */
 const chatHistory = [];
@@ -193,6 +194,54 @@ const poseFilters = {
 
 function resetPoseFilters() {
   Object.values(poseFilters).forEach((f) => f.reset());
+}
+
+// ── UI helpers ─────────────────────────────────────────────────────────────
+
+function showToast(text, durationMs = 1600) {
+  toastEl.textContent = text;
+  toastEl.hidden = false;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastEl.hidden = true;
+    toastTimer = null;
+  }, durationMs);
+}
+
+function appendMessage(role, text) {
+  const li = document.createElement("li");
+  li.className = `msg msg--${role}`;
+  li.textContent = text;
+  chatLog.append(li);
+  chatLog.scrollTop = chatLog.scrollHeight;
+}
+
+function canChat() {
+  return Boolean(appConfig && !appConfig.mock);
+}
+
+function syncControls() {
+  const busy = isAwaitingReply || isSpeaking;
+  chatInput.disabled = busy || !canChat();
+  sendBtn.disabled = busy || !canChat();
+  stopBtn.hidden = !isSpeaking;
+
+  micBtn.classList.toggle("is-live", liveVoiceEnabled && !isListening);
+  micBtn.classList.toggle("is-listening", isListening);
+  micIcon.textContent = liveVoiceEnabled ? "mic" : "mic_off";
+}
+
+function setSpeaking(speaking) {
+  isSpeaking = speaking;
+  syncControls();
+  if (!speaking && liveVoiceEnabled && presenterReady && !isAwaitingReply) {
+    scheduleMicResume(350);
+  }
+}
+
+function setAwaitingReply(awaiting) {
+  isAwaitingReply = awaiting;
+  syncControls();
 }
 
 // ── Network helper ─────────────────────────────────────────────────────────
@@ -316,8 +365,7 @@ async function initHandLandmarker() {
         minTrackingConfidence: 0.5,
       },
     );
-  } catch (gpuErr) {
-    console.warn("[Palm] GPU delegate unavailable, falling back to CPU:", gpuErr);
+  } catch {
     handLandmarker = await vision.HandLandmarker.createFromOptions(
       filesetResolver,
       {
@@ -333,10 +381,6 @@ async function initHandLandmarker() {
   return handLandmarker;
 }
 
-/**
- * Map a normalized MediaPipe landmark [0..1] into screen pixel coordinates,
- * accounting for `object-fit: cover` cropping and front-camera mirroring.
- */
 function landmarkToScreen(lm, vw, vh, cw, ch, mirrored) {
   const scale = Math.max(cw / vw, ch / vh);
   const renderedW = vw * scale;
@@ -350,9 +394,6 @@ function landmarkToScreen(lm, vw, vh, cw, ch, mirrored) {
   };
 }
 
-/**
- * Determine whether the hand is open (palm spread) rather than closed into a fist.
- */
 function isHandOpen(landmarks) {
   const wrist = landmarks[0];
   const pairs = [
@@ -373,12 +414,10 @@ function isHandOpen(landmarks) {
 }
 
 /**
- * Compute 3D hand tilt (yaw, pitch, roll in degrees) from MediaPipe 3D worldLandmarks.
- * Uses the palm plane normal (cross product of wrist->middle and index->pinky) so the
- * avatar's 3D camera orbit follows how the user tilts/twists their hand, instead of
- * rotating awkwardly with the phone's 2D roll.
+ * Compute raw 3D hand orientation angles (in degrees) from worldLandmarks.
+ * Calibration offset is subtracted afterwards so any natural hand pose can be zeroed.
  */
-function computeHandOrbit(worldLandmarks, mirrored) {
+function computeRawHandOrbit(worldLandmarks, mirrored) {
   const w0 = worldLandmarks[0];
   const w5 = worldLandmarks[5];
   const w9 = worldLandmarks[9];
@@ -386,10 +425,15 @@ function computeHandOrbit(worldLandmarks, mirrored) {
 
   const signX = mirrored ? -1 : 1;
 
-  // Across-palm vector (index MCP -> pinky MCP)
-  const ux = (w17.x - w5.x) * signX;
-  const uy = w17.y - w5.y;
-  const uz = w17.z - w5.z;
+  // Across-palm vector (normalized to always point left -> right on screen)
+  let ux = (w17.x - w5.x) * signX;
+  let uy = w17.y - w5.y;
+  let uz = w17.z - w5.z;
+  if (ux < 0) {
+    ux = -ux;
+    uy = -uy;
+    uz = -uz;
+  }
   const uLen = Math.hypot(ux, uy, uz) || 1;
   const u = { x: ux / uLen, y: uy / uLen, z: uz / uLen };
 
@@ -400,7 +444,7 @@ function computeHandOrbit(worldLandmarks, mirrored) {
   const vLen = Math.hypot(vx, vy, vz) || 1;
   const v = { x: vx / vLen, y: vy / vLen, z: vz / vLen };
 
-  // Palm normal = normalize(u x v), flipped to face toward camera (z < 0)
+  // Palm normal facing camera (nz <= 0)
   let nx = u.y * v.z - u.z * v.y;
   let ny = u.z * v.x - u.x * v.z;
   let nz = u.x * v.y - u.y * v.x;
@@ -414,17 +458,9 @@ function computeHandOrbit(worldLandmarks, mirrored) {
     nz = -nz;
   }
 
-  // Yaw: keep subtle so tilting the hand doesn't spin the avatar sideways
-  const yaw = clamp(Math.atan2(nx, -nz) * RAD_TO_DEG * 0.35, -22, 22);
-
-  // Pitch: laying the palm flat raises the camera angle (looking down at the avatar)
-  // MediaPipe Y points downward, so an upward-facing palm has ny < 0 -> positive pitch
-  const palmUpTilt = Math.asin(clamp(-ny, -0.95, 0.95)) * RAD_TO_DEG;
-  const pitch = clamp(10 + palmUpTilt * 0.6, -6, 44);
-
-  // Roll: tilt the avatar to stay perpendicular to the palm plane
-  const acrossTilt = Math.atan2(uy, Math.abs(ux) + 1e-4) * RAD_TO_DEG;
-  const roll = clamp(-acrossTilt * 0.85, -35, 35);
+  const yaw = Math.atan2(nx, -nz) * RAD_TO_DEG * 0.35;
+  const pitch = Math.asin(clamp(-ny, -0.95, 0.95)) * RAD_TO_DEG * 0.6;
+  const roll = Math.atan2(u.y, u.x) * RAD_TO_DEG * 0.85;
 
   return { yaw, pitch, roll };
 }
@@ -470,6 +506,21 @@ function applyDefault3DOrbit() {
   }
 }
 
+function calibrateNow() {
+  if (lastRawOrbit) {
+    calibrationOffset = { ...lastRawOrbit };
+  } else {
+    calibrationOffset = { yaw: 0, pitch: 0, roll: 0 };
+  }
+  poseFilters.yaw.reset();
+  poseFilters.pitch.reset();
+  poseFilters.roll.reset();
+  applyDefault3DOrbit();
+  showToast("傾きをリセットしました");
+}
+
+calibrateBtn.addEventListener("click", calibrateNow);
+
 function setPalmVisible(visible) {
   if (palmVisible === visible) return;
   palmVisible = visible;
@@ -481,10 +532,6 @@ function setArTrackingMode(enabled) {
   arTrackingEnabled = enabled && Boolean(cameraStream && handLandmarker);
   avatarLayer.classList.toggle("is-ar", arTrackingEnabled);
   avatarLayer.classList.toggle("is-fixed", !arTrackingEnabled);
-
-  arModeBtn.hidden = !cameraStream || !handLandmarker;
-  arModeBtn.textContent = arTrackingEnabled ? "AR追従: ON" : "AR追従: 固定";
-  arModeBtn.classList.toggle("is-active", arTrackingEnabled);
 
   if (arTrackingEnabled) {
     resetPoseFilters();
@@ -512,7 +559,6 @@ function startTrackingLoop() {
       return;
     }
 
-    // Run hand detection every 2nd frame (~30fps) to keep mobile smooth
     frameCounter++;
     if (frameCounter % 2 !== 0) return;
 
@@ -534,14 +580,11 @@ function startTrackingLoop() {
 
       const p0 = landmarkToScreen(landmarks[0], vw, vh, cw, ch, mirrored);
       const p5 = landmarkToScreen(landmarks[5], vw, vh, cw, ch, mirrored);
-      const p9 = landmarkToScreen(landmarks[9], vw, vh, cw, ch, mirrored);
       const p17 = landmarkToScreen(landmarks[17], vw, vh, cw, ch, mirrored);
 
-      // Anchor feet directly on the palm center (centroid of 0, 5, 17)
       const rawFootX = (p0.x + p5.x + p17.x) / 3;
       const rawFootY = (p0.y + p5.y + p17.y) / 3;
 
-      // Palm width (index MCP to pinky MCP, ~8cm real world) drives scale
       const palmWidthPx = Math.hypot(p5.x - p17.x, p5.y - p17.y);
       const rawScale = clamp((palmWidthPx * 2.2) / RIG_WIDTH, 0.38, 1.9);
 
@@ -551,8 +594,6 @@ function startTrackingLoop() {
       const y = poseFilters.y.filter(rawFootY, now);
       const scale = poseFilters.scale.filter(rawScale, now);
 
-      // Keep the 2D container upright (no 2D CSS rotate tied to phone/camera angle)
-      // and drive 3D perspective strictly from the hand's 3D tilt via setCameraOrbit.
       const tx = x - RIG_ANCHOR_X;
       const ty = y - RIG_ANCHOR_Y;
       avatarRig.style.transform =
@@ -560,14 +601,23 @@ function startTrackingLoop() {
         `scale(${scale.toFixed(3)})`;
 
       if (worldLandmarks) {
-        const rawOrbit = computeHandOrbit(worldLandmarks, mirrored);
-        const yaw = poseFilters.yaw.filter(rawOrbit.yaw, now);
-        const pitch = poseFilters.pitch.filter(rawOrbit.pitch, now);
-        const roll = poseFilters.roll.filter(rawOrbit.roll, now);
+        const raw = computeRawHandOrbit(worldLandmarks, mirrored);
+        lastRawOrbit = raw;
+
+        const targetYaw = clamp(raw.yaw - calibrationOffset.yaw, -22, 22);
+        const targetPitch = clamp(
+          BASE_ORBIT.pitch + (raw.pitch - calibrationOffset.pitch),
+          -6,
+          44,
+        );
+        const targetRoll = clamp(raw.roll - calibrationOffset.roll, -35, 35);
+
+        const yaw = poseFilters.yaw.filter(targetYaw, now);
+        const pitch = poseFilters.pitch.filter(targetPitch, now);
+        const roll = poseFilters.roll.filter(targetRoll, now);
 
         applyCameraOrbit(yaw, pitch, roll, now);
 
-        // Adjust contact shadow flatness with hand pitch for extra 3D realism
         const shadowScaleY = clamp(0.65 + (pitch / 50) * 0.65, 0.55, 1.35);
         palmShadow.style.transform = `translateX(-50%) scaleY(${shadowScaleY.toFixed(2)})`;
       }
@@ -589,15 +639,12 @@ function stopTrackingLoop() {
   }
 }
 
-arModeBtn.addEventListener("click", () => {
-  setArTrackingMode(!arTrackingEnabled);
-});
-
 cameraFlipBtn.addEventListener("click", async () => {
   const next = facingMode === "environment" ? "user" : "environment";
   cameraFlipBtn.disabled = true;
   try {
     await startCamera(next);
+    calibrationOffset = { yaw: 0, pitch: 0, roll: 0 };
     resetPoseFilters();
   } catch (err) {
     console.warn("[Palm] Camera flip failed:", err);
@@ -605,61 +652,6 @@ cameraFlipBtn.addEventListener("click", async () => {
     cameraFlipBtn.disabled = false;
   }
 });
-
-// ── UI helpers ─────────────────────────────────────────────────────────────
-
-function setStatus(label, state = "idle") {
-  statusBadge.textContent = label;
-  statusDot.className = "brand-dot";
-  if (state === "ready") statusDot.classList.add("is-ready");
-  if (state === "busy") statusDot.classList.add("is-busy");
-  if (state === "error") statusDot.classList.add("is-error");
-}
-
-function showEmotion({ emotion, intensity }) {
-  emotionBadge.textContent = `${emotion} · ${intensity}`;
-  emotionBadge.hidden = false;
-}
-
-function appendMessage(role, text) {
-  const li = document.createElement("li");
-  li.className = `msg msg--${role}`;
-  li.textContent = text;
-  chatLog.append(li);
-  chatLog.scrollTop = chatLog.scrollHeight;
-}
-
-function canChat() {
-  return Boolean(appConfig && !appConfig.mock);
-}
-
-function syncControls() {
-  const busy = isAwaitingReply || isSpeaking;
-  chatInput.disabled = busy || !canChat();
-  sendBtn.disabled = busy || !canChat();
-  micBtn.disabled = busy || !canChat();
-  stopBtn.hidden = !isSpeaking;
-}
-
-function setSpeaking(speaking) {
-  isSpeaking = speaking;
-  if (speaking) {
-    setStatus("お話し中", "busy");
-  } else if (presenterReady) {
-    setStatus("待機中", "ready");
-  }
-  syncControls();
-}
-
-function setAwaitingReply(awaiting) {
-  isAwaitingReply = awaiting;
-  if (awaiting) {
-    setStatus("考え中…", "busy");
-  } else if (!isSpeaking && presenterReady) {
-    setStatus("待機中", "ready");
-  }
-  syncControls();
-}
 
 // ── Emotion heuristic ──────────────────────────────────────────────────────
 
@@ -700,29 +692,23 @@ function attachPresenterListeners(el) {
     (/** @type {CustomEvent<PresenterStatusEvent>} */ e) => {
       if (el !== presenter) return;
       const { status, message } = e.detail ?? {};
-      if (status === "Initializing") {
-        setStatus("アバター起動中…", "busy");
-        return;
-      }
       if (status === "Failed") {
         presenterReady = false;
         isLaunching = false;
-        setStatus("起動失敗", "error");
         startOverlay.hidden = false;
         startBtn.disabled = false;
         startBtn.textContent = "もう一度試す";
         startHint.textContent = message
           ? `エラー: ${message}`
-          : "アバターの起動に失敗しました。もう一度タップしてください。";
+          : "起動に失敗しました。もう一度タップしてください。";
         return;
       }
       if (status === "Ready") {
         presenterReady = true;
         isLaunching = false;
         startOverlay.hidden = true;
+        topActions.hidden = false;
         chatHud.hidden = false;
-        endSessionBtn.hidden = false;
-        setStatus("準備完了", "ready");
         presenter.updateCameraAngle?.("fullbody");
         applyDefault3DOrbit();
         syncControls();
@@ -731,21 +717,13 @@ function attachPresenterListeners(el) {
           setArTrackingMode(true);
         }
 
-        appendMessage("assistant", GREETING);
-        speak(GREETING, { emotion: "joy", intensity: "neutral" }).then(
-          (queued) => {
-            if (!queued) setSpeaking(false);
-          },
-        );
+        // Start live hands-free mic automatically if supported (no auto-speech greeting)
+        if (recognition) {
+          liveVoiceEnabled = true;
+          syncControls();
+          scheduleMicResume(400);
+        }
       }
-    },
-  );
-
-  el.addEventListener(
-    "PERFORMANCE_STATE",
-    (/** @type {CustomEvent<PerformanceStateEvent>} */ e) => {
-      const state = e.detail?.state;
-      if (state) console.debug("[Palm] PERFORMANCE_STATE:", state);
     },
   );
 
@@ -756,26 +734,21 @@ function attachPresenterListeners(el) {
 
   el.addEventListener("CONNECT_KEY_REJECTED", () => {
     if (el !== presenter) return;
-    setStatus("キーエラー", "error");
     startOverlay.hidden = false;
     startBtn.disabled = false;
     startBtn.textContent = "タップして開始";
-    startHint.textContent =
-      "Connect APIキーが拒否されました。設定を確認してください。";
+    startHint.textContent = "APIキーが拒否されました。設定を確認してください。";
   });
 }
 
 attachPresenterListeners(presenter);
 
-// ── End session (stop camera, speech & presenter to save credits/tokens) ───
+// ── End session (stop camera, mic, speech & presenter) ─────────────────────
 
 function endSession() {
-  if (isListening && recognition) {
-    try {
-      recognition.stop();
-    } catch {}
-    stopListening();
-  }
+  liveVoiceEnabled = false;
+  clearMicResumeTimer();
+  pauseListening();
 
   stopTrackingLoop();
   stopCamera();
@@ -795,7 +768,6 @@ function endSession() {
     console.debug("[Palm] Presenter cleanup:", err);
   }
 
-  // Replace <sv-presenter> with a fresh uninitialized element so WebGL & sockets stop
   const fresh = /** @type {typeof presenter} */ (
     document.createElement("sv-presenter")
   );
@@ -809,18 +781,14 @@ function endSession() {
   isSpeaking = false;
   isAwaitingReply = false;
 
+  topActions.hidden = true;
   chatHud.hidden = true;
-  arModeBtn.hidden = true;
   cameraFlipBtn.hidden = true;
-  endSessionBtn.hidden = true;
-  emotionBadge.hidden = true;
 
   startOverlay.hidden = false;
   startBtn.disabled = false;
   startBtn.textContent = "もう一度開始";
-  startHint.textContent =
-    "セッションを停止しました（クレジット・カメラ停止中）";
-  setStatus("停止中", "idle");
+  startHint.textContent = "セッションを停止しました";
 }
 
 endSessionBtn.addEventListener("click", endSession);
@@ -833,9 +801,7 @@ async function fetchElevenLabsAudio(text) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text }),
   });
-  if (!res.ok) {
-    throw new Error(`TTS HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
   return res.arrayBuffer();
 }
 
@@ -845,33 +811,24 @@ async function speak(text, tone = inferEmotion(text)) {
   presenter.setThinking?.(false);
   if (document.hidden) return false;
 
-  showEmotion(tone);
+  // Pause mic before speaking so avatar audio doesn't trigger phone-call mode or echo
+  clearMicResumeTimer();
+  pauseListening();
   setSpeaking(true);
 
   try {
-    // Prefer ElevenLabs TTS + presentWithAudio() when configured on the server;
-    // gracefully fall back to Perxona's built-in present() if TTS fails.
     if (appConfig?.tts && typeof presenter.presentWithAudio === "function") {
       try {
         const audioBuf = await fetchElevenLabsAudio(trimmed);
         const result = await presenter.presentWithAudio(audioBuf, trimmed, tone);
         if (result?.success) return true;
-        console.warn(
-          `[Palm] presentWithAudio() failed (${result?.code}), falling back to present(): ${result?.message ?? ""}`,
-        );
       } catch (ttsErr) {
-        console.warn(
-          "[Palm] ElevenLabs TTS unavailable, falling back to present():",
-          ttsErr,
-        );
+        console.warn("[Palm] ElevenLabs fallback to present():", ttsErr);
       }
     }
 
     const result = await presenter.present(trimmed, tone);
     if (!result?.success) {
-      console.error(
-        `[Palm] present() failed (${result?.code}): ${result?.message ?? ""}`,
-      );
       appendMessage(
         "error",
         `音声再生に失敗しました (${result?.code ?? "unknown"})`,
@@ -893,10 +850,16 @@ function interruptSpeaking() {
 stopBtn.addEventListener("click", interruptSpeaking);
 
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && isSpeaking) interruptSpeaking();
+  if (document.hidden) {
+    clearMicResumeTimer();
+    pauseListening();
+    if (isSpeaking) interruptSpeaking();
+  } else if (liveVoiceEnabled && presenterReady && !isSpeaking && !isAwaitingReply) {
+    scheduleMicResume(300);
+  }
 });
 
-// ── Chat submission (via server-managed /api/palm/chat) ────────────────────
+// ── Chat submission ────────────────────────────────────────────────────────
 
 const toConnectMessages = (turns) =>
   turns.map(({ role, text }) => ({ role, parts: [{ type: "text", text }] }));
@@ -904,6 +867,9 @@ const toConnectMessages = (turns) =>
 async function sendMessage(rawText) {
   const text = rawText.trim();
   if (!text || isAwaitingReply || isSpeaking || !canChat()) return;
+
+  clearMicResumeTimer();
+  pauseListening();
 
   chatInput.value = "";
   appendMessage("user", text);
@@ -937,10 +903,9 @@ async function sendMessage(rawText) {
     appendMessage(
       "error",
       isSubIssue
-        ? "クレジットまたはサブスクリプションの上限に達しました。"
+        ? "クレジットの上限に達しました。"
         : `返答の取得に失敗しました: ${err.message}`,
     );
-    console.error("[Palm] chat error:", err);
   } finally {
     setAwaitingReply(false);
     if (!queued) setSpeaking(false);
@@ -952,11 +917,50 @@ chatForm.addEventListener("submit", (e) => {
   sendMessage(chatInput.value);
 });
 
-// ── Web Speech API voice input ─────────────────────────────────────────────
+// ── Live hands-free voice input (Web Speech API) ───────────────────────────
 
 const SpeechRecognitionCtor =
   window.SpeechRecognition || window.webkitSpeechRecognition || null;
 let recognition = null;
+
+function clearMicResumeTimer() {
+  if (resumeMicTimer) {
+    clearTimeout(resumeMicTimer);
+    resumeMicTimer = null;
+  }
+}
+
+function scheduleMicResume(delayMs = 300) {
+  clearMicResumeTimer();
+  if (!liveVoiceEnabled || !recognition || !presenterReady || isSpeaking || isAwaitingReply || document.hidden) {
+    return;
+  }
+  resumeMicTimer = setTimeout(() => {
+    resumeMicTimer = null;
+    startListening();
+  }, delayMs);
+}
+
+function startListening() {
+  if (!recognition || isListening || isSpeaking || isAwaitingReply || !presenterReady) {
+    return;
+  }
+  try {
+    recognition.start();
+  } catch {
+    // Already started or requires user tap on strict iOS policy
+  }
+}
+
+function pauseListening() {
+  if (!recognition || !isListening) return;
+  try {
+    recognition.stop();
+  } catch {}
+  isListening = false;
+  presenter.setListening?.(false);
+  syncControls();
+}
 
 if (SpeechRecognitionCtor) {
   micBtn.hidden = false;
@@ -967,9 +971,8 @@ if (SpeechRecognitionCtor) {
 
   recognition.addEventListener("start", () => {
     isListening = true;
-    micBtn.classList.add("is-listening");
-    setStatus("聞いています…", "busy");
     presenter.setListening?.(true);
+    syncControls();
   });
 
   recognition.addEventListener("result", (event) => {
@@ -981,45 +984,52 @@ if (SpeechRecognitionCtor) {
     }
     chatInput.value = transcript;
     if (isFinal && transcript.trim()) {
-      stopListening();
+      pauseListening();
       sendMessage(transcript);
     }
   });
 
   recognition.addEventListener("error", (event) => {
-    console.warn("[Palm] SpeechRecognition error:", event.error);
-    stopListening();
+    isListening = false;
+    presenter.setListening?.(false);
+    syncControls();
+    if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+      liveVoiceEnabled = false;
+      syncControls();
+      return;
+    }
+    // Transient errors (no-speech, aborted) -> keep live mode listening
+    if (liveVoiceEnabled && !isSpeaking && !isAwaitingReply) {
+      scheduleMicResume(500);
+    }
   });
 
   recognition.addEventListener("end", () => {
-    stopListening();
+    isListening = false;
+    presenter.setListening?.(false);
+    syncControls();
+    if (liveVoiceEnabled && !isSpeaking && !isAwaitingReply) {
+      scheduleMicResume(350);
+    }
   });
 
   micBtn.addEventListener("click", () => {
-    if (isAwaitingReply || isSpeaking) return;
-    if (isListening) {
-      recognition.stop();
-    } else {
-      try {
-        recognition.start();
-      } catch (err) {
-        console.warn("[Palm] recognition.start failed:", err);
+    liveVoiceEnabled = !liveVoiceEnabled;
+    if (liveVoiceEnabled) {
+      if (!isSpeaking && !isAwaitingReply) {
+        startListening();
       }
+      showToast("ライブ会話 ON");
+    } else {
+      clearMicResumeTimer();
+      pauseListening();
+      showToast("ライブ会話 OFF");
     }
+    syncControls();
   });
 }
 
-function stopListening() {
-  if (!isListening) return;
-  isListening = false;
-  micBtn.classList.remove("is-listening");
-  presenter.setListening?.(false);
-  if (presenterReady && !isAwaitingReply && !isSpeaking) {
-    setStatus("待機中", "ready");
-  }
-}
-
-// ── Target resolution (built-in catalog avatar + transparent scene + voice)
+// ── Target resolution ──────────────────────────────────────────────────────
 
 async function resolvePalmTarget(cfg) {
   const base = cfg.fixedTarget ?? {};
@@ -1048,8 +1058,7 @@ async function resolvePalmTarget(cfg) {
       voiceId: preferredVoice?.id ?? base.voiceId,
       personalityTrait: "Casual",
     };
-  } catch (err) {
-    console.warn("[Palm] Catalog lookup fallback to fixedTarget:", err);
+  } catch {
     return {
       ...base,
       personalityTrait: "Casual",
@@ -1071,10 +1080,8 @@ startBtn.addEventListener("click", async () => {
   isLaunching = true;
   startBtn.disabled = true;
   startBtn.textContent = "起動中…";
-  setStatus("接続中…", "busy");
 
   try {
-    // Must run directly inside the tap gesture for iOS Safari autoplay policy
     await presenter.resumeAudioPlayback?.();
 
     const [keyRes] = await Promise.all([
@@ -1094,21 +1101,17 @@ startBtn.addEventListener("click", async () => {
     startBtn.disabled = false;
     startBtn.textContent = "もう一度試す";
     startHint.textContent = `起動エラー: ${err.message}`;
-    setStatus("エラー", "error");
   }
 });
 
 // ── Bootstrap ──────────────────────────────────────────────────────────────
 
 async function bootstrap() {
-  setStatus("設定確認中…", "busy");
   try {
     appConfig = await request("/api/config");
     if (appConfig.mock) {
       throw new Error("モックモードではアバターを起動できません");
     }
-
-    prereqNotice.hidden = true;
 
     const [target] = await Promise.all([
       resolvePalmTarget(appConfig),
@@ -1124,13 +1127,11 @@ async function bootstrap() {
 
     startBtn.disabled = false;
     startBtn.textContent = "タップして開始";
-    setStatus("準備OK", "ready");
   } catch (err) {
     console.error("[Palm] Bootstrap failed:", err);
     startBtn.disabled = true;
     startBtn.textContent = "起動できません";
     startHint.textContent = err.message;
-    setStatus("エラー", "error");
   }
 }
 

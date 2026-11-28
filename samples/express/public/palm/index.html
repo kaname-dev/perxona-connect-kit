@@ -6,14 +6,17 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <title>Palm Companion — AR手のひらアシスタント</title>
+    <title>Palm Companion</title>
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400,1,0"
+    />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <main class="app">
       <!-- 3D Avatar + Rear Camera AR Stage -->
       <section class="stage" id="stage" aria-label="ARアバター表示エリア">
-        <!-- Fullscreen camera feed (stays in browser only, never uploaded) -->
         <video
           class="camera-video"
           id="camera-video"
@@ -22,7 +25,6 @@
           muted
         ></video>
 
-        <!-- Avatar container: anchored to palm in AR mode, centered in fixed mode -->
         <div class="avatar-layer is-fixed" id="avatar-layer">
           <div class="avatar-rig" id="avatar-rig">
             <div class="palm-shadow" id="palm-shadow" aria-hidden="true"></div>
@@ -30,72 +32,64 @@
           </div>
         </div>
 
-        <!-- Subtle guide shown when AR tracking is on but no open palm is visible -->
+        <!-- Subtle guide when AR is active and no palm is detected -->
         <div class="palm-guide" id="palm-guide" hidden>
-          <span class="palm-guide-pill">手のひらをカメラにかざしてください</span>
+          <span class="palm-guide-pill">手のひらをかざしてください</span>
         </div>
 
-        <!-- Top status bar -->
-        <header class="hud-top">
-          <div class="brand">
-            <span class="brand-dot" id="status-dot" aria-hidden="true"></span>
-            <span class="brand-title">Palm Companion</span>
-          </div>
+        <!-- Toast feedback (e.g. calibration done) -->
+        <div class="toast" id="toast" hidden></div>
 
-          <div class="hud-controls">
-            <button
-              type="button"
-              class="hud-btn"
-              id="ar-mode-btn"
-              hidden
-              title="手のひら追従 / 固定表示を切替"
-            >
-              AR追従: ON
-            </button>
-            <button
-              type="button"
-              class="hud-btn"
-              id="camera-flip-btn"
-              hidden
-              title="背面 / 前面カメラを切替"
-            >
-              カメラ切替
-            </button>
-            <button
-              type="button"
-              class="hud-btn hud-btn--danger"
-              id="end-session-btn"
-              hidden
-              title="アバターとカメラを停止してクレジット消費を止める"
-            >
-              終了
-            </button>
-            <span class="badge badge--emotion" id="emotion-badge" hidden></span>
-            <span class="badge badge--status" id="status-badge">待機中</span>
-          </div>
-        </header>
+        <!-- Minimal top-right icon toolbar -->
+        <div class="top-actions" id="top-actions" hidden>
+          <button
+            type="button"
+            class="circle-btn"
+            id="calibrate-btn"
+            aria-label="傾きをキャリブレーション"
+            title="現在の手の角度を正面にリセット"
+          >
+            <span class="material-symbols-rounded">center_focus_strong</span>
+          </button>
+          <button
+            type="button"
+            class="circle-btn"
+            id="camera-flip-btn"
+            aria-label="カメラ切替"
+            title="カメラ切替"
+            hidden
+          >
+            <span class="material-symbols-rounded">cameraswitch</span>
+          </button>
+          <button
+            type="button"
+            class="circle-btn circle-btn--danger"
+            id="end-session-btn"
+            aria-label="終了"
+            title="セッションを終了"
+          >
+            <span class="material-symbols-rounded">power_settings_new</span>
+          </button>
+        </div>
 
-        <!-- Start overlay (unlocks audio + camera + presenter on explicit tap) -->
+        <!-- Start overlay -->
         <div class="start-overlay" id="start-overlay">
           <div class="start-card">
-            <p class="start-eyebrow">PERXONA AR COMPANION</p>
             <h1 class="start-title">手のひらアシスタント</h1>
             <p class="start-desc">
-              カメラに手のひらをかざすと、小さな相棒が現れます。<br />
-              気軽に話しかけてみてください。
+              手のひらをかざして、そのまま話しかけてください。
             </p>
-            <p class="start-notice" id="prereq-notice" hidden></p>
             <button type="button" class="start-btn" id="start-btn" disabled>
               準備中…
             </button>
             <p class="start-hint" id="start-hint">
-              タップするとカメラと音声を有効にして起動します（映像は端末内のみで処理）
+              映像は端末内のみで処理されます
             </p>
           </div>
         </div>
       </section>
 
-      <!-- Floating conversation HUD -->
+      <!-- Minimal bottom conversation bar -->
       <section class="chat-hud" id="chat-hud" hidden aria-label="会話パネル">
         <ul class="chat-log" id="chat-log" aria-live="polite"></ul>
 
@@ -104,23 +98,18 @@
             type="button"
             class="icon-btn mic-btn"
             id="mic-btn"
-            aria-label="音声入力"
-            title="音声入力"
+            aria-label="ライブ音声会話の切替"
+            title="ライブ音声会話 ON/OFF"
             hidden
           >
-            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-              <path
-                fill="currentColor"
-                d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3Zm5-3a1 1 0 1 0-2 0 3 3 0 0 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 11Z"
-              />
-            </svg>
+            <span class="material-symbols-rounded" id="mic-icon">mic_off</span>
           </button>
 
           <input
             type="text"
             class="chat-input"
             id="chat-input"
-            placeholder="話しかけてみて…"
+            placeholder="話しかけるか入力…"
             maxlength="400"
             enterkeyhint="send"
           />
@@ -133,18 +122,17 @@
             title="読み上げを停止"
             hidden
           >
-            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-              <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />
-            </svg>
+            <span class="material-symbols-rounded">stop</span>
           </button>
 
           <button
             type="submit"
-            class="send-btn"
+            class="icon-btn send-btn"
             id="send-btn"
             aria-label="送信"
+            title="送信"
           >
-            送信
+            <span class="material-symbols-rounded">arrow_upward</span>
           </button>
         </form>
       </section>
