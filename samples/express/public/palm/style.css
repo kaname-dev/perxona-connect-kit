@@ -461,6 +461,67 @@ sv-presenter {
   color: #fff;
 }
 
+/* ── Live Voice Activity Pill ───────────────────────────────────────────── */
+
+.voice-pill {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.38rem 0.85rem;
+  border-radius: 999px;
+  background: var(--surface-strong);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  font-size: 0.8rem;
+  color: var(--text);
+  pointer-events: none;
+}
+
+.voice-pill[hidden] {
+  display: none;
+}
+
+.voice-pill.is-recording {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.voice-pill.is-processing {
+  border-color: rgba(124, 108, 255, 0.55);
+}
+
+.voice-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+}
+
+.voice-bars i {
+  display: block;
+  width: 3px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--danger);
+  transition: height 70ms ease-out;
+}
+
+.voice-pill.is-processing .voice-bars i {
+  background: var(--accent);
+  animation: wave 0.9s ease-in-out infinite;
+}
+
+.voice-pill.is-processing .voice-bars i:nth-child(2) { animation-delay: 0.12s; }
+.voice-pill.is-processing .voice-bars i:nth-child(3) { animation-delay: 0.24s; }
+.voice-pill.is-processing .voice-bars i:nth-child(4) { animation-delay: 0.36s; }
+.voice-pill.is-processing .voice-bars i:nth-child(5) { animation-delay: 0.48s; }
+
+@keyframes wave {
+  0%, 100% { height: 4px; }
+  50% { height: 15px; }
+}
+
 @keyframes pulse {
   0%,
   100% {

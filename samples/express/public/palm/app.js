@@ -46,6 +46,9 @@ const startHint = document.getElementById("start-hint");
 
 const chatHud = document.getElementById("chat-hud");
 const chatLog = document.getElementById("chat-log");
+const voicePill = document.getElementById("voice-pill");
+const voiceBars = Array.from(document.querySelectorAll("#voice-bars i"));
+const voicePillLabel = document.getElementById("voice-pill-label");
 const chatForm = /** @type {HTMLFormElement} */ (
   document.getElementById("chat-form")
 );
@@ -126,6 +129,8 @@ let lastOrbitValues = { yaw: BASE_ORBIT.yaw, pitch: BASE_ORBIT.pitch, roll: 0 };
 // Raw hand orientation & manual calibration zero-point
 let lastRawOrbit = null;
 let calibrationOffset = { yaw: 0, pitch: 0, roll: 0 };
+let deviceRollDeg = 0; // phone's horizontal tilt from DeviceOrientationEvent
+let orientationListening = false;
 let toastTimer = null;
 
 /** @type {{ role: "user" | "assistant", text: string }[]} */
@@ -224,6 +229,16 @@ function canChat() {
   return Boolean(appConfig && !appConfig.mock);
 }
 
+function updateVoiceBars(rms) {
+  const level = clamp((rms - 0.008) / 0.08, 0, 1);
+  const weights = [0.55, 0.85, 1.0, 0.85, 0.55];
+  for (let i = 0; i < voiceBars.length; i++) {
+    const jitter = 0.8 + Math.random() * 0.4;
+    const h = 4 + Math.round(level * weights[i] * jitter * 12);
+    voiceBars[i].style.height = `${clamp(h, 4, 16)}px`;
+  }
+}
+
 function syncControls() {
   const busy = isAwaitingReply || isSpeaking || isTranscribing;
   chatInput.disabled = busy || !canChat();
@@ -233,6 +248,26 @@ function syncControls() {
   micBtn.classList.toggle("is-live", liveVoiceEnabled && !isListening);
   micBtn.classList.toggle("is-listening", isListening);
   micIcon.textContent = liveVoiceEnabled ? "mic" : "mic_off";
+
+  if (isListening) {
+    voicePill.hidden = false;
+    voicePill.className = "voice-pill is-recording";
+    voicePillLabel.textContent =
+      speechLang === "en-US" ? "Listening…" : "聞いています…";
+  } else if (isTranscribing) {
+    voicePill.hidden = false;
+    voicePill.className = "voice-pill is-processing";
+    voicePillLabel.textContent =
+      speechLang === "en-US" ? "Transcribing…" : "音声を認識中…";
+  } else if (isAwaitingReply) {
+    voicePill.hidden = false;
+    voicePill.className = "voice-pill is-processing";
+    voicePillLabel.textContent =
+      speechLang === "en-US" ? "Thinking…" : "考え中…";
+  } else {
+    voicePill.hidden = true;
+    voicePill.className = "voice-pill";
+  }
 }
 
 function setSpeaking(speaking) {
@@ -530,9 +565,32 @@ function applyDefault3DOrbit() {
   }
 }
 
+async function startDeviceOrientation() {
+  if (orientationListening || typeof DeviceOrientationEvent === "undefined") return;
+  try {
+    if (typeof DeviceOrientationEvent.requestPermission === "function") {
+      const perm = await DeviceOrientationEvent.requestPermission();
+      if (perm !== "granted") return;
+    }
+    window.addEventListener("deviceorientation", (e) => {
+      if (typeof e.gamma !== "number" || Number.isNaN(e.gamma)) return;
+      // Smooth phone horizontal tilt (gamma: left/right roll in portrait)
+      const g = clamp(e.gamma, -45, 45);
+      deviceRollDeg = deviceRollDeg * 0.8 + g * 0.2;
+    });
+    orientationListening = true;
+  } catch (err) {
+    console.debug("[Palm] DeviceOrientation unavailable:", err);
+  }
+}
+
 function calibrateNow() {
   if (lastRawOrbit) {
-    calibrationOffset = { ...lastRawOrbit };
+    calibrationOffset = {
+      yaw: lastRawOrbit.yaw,
+      pitch: lastRawOrbit.pitch,
+      roll: lastRawOrbit.roll - deviceRollDeg,
+    };
   } else {
     calibrationOffset = { yaw: 0, pitch: 0, roll: 0 };
   }
@@ -634,7 +692,11 @@ function startTrackingLoop() {
           -6,
           44,
         );
-        const targetRoll = clamp(raw.roll - calibrationOffset.roll, -35, 35);
+        const targetRoll = clamp(
+          raw.roll - deviceRollDeg - calibrationOffset.roll,
+          -35,
+          35,
+        );
 
         const yaw = poseFilters.yaw.filter(targetYaw, now);
         const pitch = poseFilters.pitch.filter(targetPitch, now);
@@ -1073,6 +1135,7 @@ function startVadLoop() {
         beginRecording(now);
       }
     } else {
+      updateVoiceBars(rms);
       if (rms >= VAD_STOP_RMS) {
         lastSpeechAt = now;
       }
@@ -1309,6 +1372,7 @@ startBtn.addEventListener("click", async () => {
 
   try {
     await presenter.resumeAudioPlayback?.();
+    await startDeviceOrientation();
 
     const [keyRes] = await Promise.all([
       request("/api/connect-key"),
