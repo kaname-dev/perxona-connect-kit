@@ -1650,8 +1650,8 @@ function renderSurfaceAvatar() {
     const dPitch = deviceBetaDeg - surfaceAnchorGyro.beta;
     const pxPerDegX = rect.width / 52;
     const pxPerDegY = rect.height / 68;
-    gyroOffsetX = dYaw * pxPerDegX;
-    gyroOffsetY = dPitch * pxPerDegY;
+    gyroOffsetX = -dYaw * pxPerDegX;
+    gyroOffsetY = -dPitch * pxPerDegY;
   }
 
   const x = rect.width * surfacePos.x + gyroOffsetX;
