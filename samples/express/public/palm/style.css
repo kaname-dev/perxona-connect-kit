@@ -190,6 +190,12 @@ sv-presenter {
   color: #fecaca;
 }
 
+.circle-btn--lang {
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
 /* ── Guide & Toast ──────────────────────────────────────────────────────── */
 
 .palm-guide,

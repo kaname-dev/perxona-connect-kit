@@ -25,6 +25,9 @@ const palmGuide = document.getElementById("palm-guide");
 const toastEl = document.getElementById("toast");
 
 const topActions = document.getElementById("top-actions");
+const langBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("lang-btn")
+);
 const calibrateBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("calibrate-btn")
 );
@@ -105,6 +108,7 @@ let isSpeaking = false;
 let liveVoiceEnabled = false;
 let isListening = false;
 let resumeMicTimer = null;
+let speechLang = "ja-JP"; // toggles between "ja-JP" and "en-US"
 
 // Camera, AR & calibration state
 let cameraStream = null;
@@ -793,6 +797,20 @@ function endSession() {
 
 endSessionBtn.addEventListener("click", endSession);
 
+// ── iOS AudioSession helper (forces loud speaker output instead of earpiece)
+
+function setAudioSessionType(type) {
+  try {
+    if ("audioSession" in navigator && navigator.audioSession) {
+      navigator.audioSession.type = type;
+    }
+  } catch {
+    // Not supported on this browser
+  }
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // ── Speak / Interrupt ──────────────────────────────────────────────────────
 
 async function fetchElevenLabsAudio(text) {
@@ -811,15 +829,21 @@ async function speak(text, tone = inferEmotion(text)) {
   presenter.setThinking?.(false);
   if (document.hidden) return false;
 
-  // Pause mic before speaking so avatar audio doesn't trigger phone-call mode or echo
+  // Release mic and switch iOS audio session to "playback" (loudspeaker)
   clearMicResumeTimer();
-  pauseListening();
+  const wasListening = isListening;
+  pauseListening(true);
+  setAudioSessionType("playback");
+  if (wasListening) await wait(160);
+  await presenter.resumeAudioPlayback?.();
+
   setSpeaking(true);
 
   try {
     if (appConfig?.tts && typeof presenter.presentWithAudio === "function") {
       try {
         const audioBuf = await fetchElevenLabsAudio(trimmed);
+        setAudioSessionType("playback");
         const result = await presenter.presentWithAudio(audioBuf, trimmed, tone);
         if (result?.success) return true;
       } catch (ttsErr) {
@@ -827,6 +851,7 @@ async function speak(text, tone = inferEmotion(text)) {
       }
     }
 
+    setAudioSessionType("playback");
     const result = await presenter.present(trimmed, tone);
     if (!result?.success) {
       appendMessage(
@@ -946,21 +971,43 @@ function startListening() {
     return;
   }
   try {
+    recognition.lang = speechLang;
+    setAudioSessionType("play-and-record");
     recognition.start();
   } catch {
     // Already started or requires user tap on strict iOS policy
   }
 }
 
-function pauseListening() {
+function pauseListening(immediate = false) {
   if (!recognition || !isListening) return;
   try {
-    recognition.stop();
+    if (immediate) {
+      recognition.abort();
+    } else {
+      recognition.stop();
+    }
   } catch {}
   isListening = false;
   presenter.setListening?.(false);
   syncControls();
 }
+
+langBtn.addEventListener("click", () => {
+  speechLang = speechLang === "ja-JP" ? "en-US" : "ja-JP";
+  const isEn = speechLang === "en-US";
+  langBtn.textContent = isEn ? "EN" : "JA";
+  chatInput.placeholder = isEn ? "Speak or type…" : "話しかけるか入力…";
+  showToast(isEn ? "English" : "日本語");
+
+  if (recognition) {
+    recognition.lang = speechLang;
+    if (isListening) {
+      pauseListening(true);
+      scheduleMicResume(200);
+    }
+  }
+});
 
 if (SpeechRecognitionCtor) {
   micBtn.hidden = false;
