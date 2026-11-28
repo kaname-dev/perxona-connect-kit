@@ -680,13 +680,38 @@ function applyDefault3DOrbit() {
   }
 }
 
-async function startDeviceOrientation() {
-  if (orientationListening || typeof DeviceOrientationEvent === "undefined") return;
+let orientationPermissionPending = null;
+
+// Must be called synchronously inside a user gesture (tap) on iOS Safari.
+function requestOrientationAccess() {
+  if (orientationListening || typeof DeviceOrientationEvent === "undefined") {
+    return Promise.resolve(orientationListening);
+  }
+  if (orientationPermissionPending) return orientationPermissionPending;
+  const needsPermission =
+    typeof DeviceOrientationEvent.requestPermission === "function";
+  const permissionPromise = needsPermission
+    ? DeviceOrientationEvent.requestPermission()
+    : Promise.resolve("granted");
+  orientationPermissionPending = permissionPromise
+    .then((perm) => {
+      if (perm !== "granted") return false;
+      attachOrientationListener();
+      return true;
+    })
+    .catch((err) => {
+      console.debug("[Palm] DeviceOrientation permission failed:", err);
+      return false;
+    })
+    .finally(() => {
+      orientationPermissionPending = null;
+    });
+  return orientationPermissionPending;
+}
+
+function attachOrientationListener() {
+  if (orientationListening) return;
   try {
-    if (typeof DeviceOrientationEvent.requestPermission === "function") {
-      const perm = await DeviceOrientationEvent.requestPermission();
-      if (perm !== "granted") return;
-    }
     window.addEventListener("deviceorientation", (e) => {
       if (typeof e.gamma === "number" && !Number.isNaN(e.gamma)) {
         // Smooth phone horizontal tilt (gamma: left/right roll in portrait)
@@ -699,8 +724,12 @@ async function startDeviceOrientation() {
       if (typeof e.beta === "number" && !Number.isNaN(e.beta)) {
         deviceBetaDeg = e.beta;
       }
-      if (placementMode === "surface" && !isHoldingAvatar) {
-        renderSurfaceAvatar();
+      if (placementMode === "surface") {
+        // Sensor data may arrive after entering fixed mode: anchor on first sample
+        if (surfaceAnchorGyro.alpha === null && deviceAlphaDeg !== null) {
+          captureSurfaceGyroAnchor();
+        }
+        if (!isHoldingAvatar) renderSurfaceAvatar();
       }
     });
     orientationListening = true;
@@ -1503,9 +1532,12 @@ startBtn.addEventListener("click", async () => {
   startBtn.disabled = true;
   startBtn.textContent = isJaUi ? "起動中…" : "Starting…";
 
+  // Request motion permission synchronously within the tap (iOS requirement)
+  const orientationPromise = requestOrientationAccess();
+
   try {
     await presenter.resumeAudioPlayback?.();
-    await startDeviceOrientation();
+    await orientationPromise;
 
     const [keyRes] = await Promise.all([
       request("/api/connect-key"),
@@ -1667,7 +1699,22 @@ function setPlacementMode(mode, silent = false) {
 }
 
 placeBtn.addEventListener("click", () => {
-  setPlacementMode(placementMode === "palm" ? "surface" : "palm");
+  // Also a user gesture: retry motion permission if it was not granted at start
+  const motionPromise = requestOrientationAccess();
+  const nextMode = placementMode === "palm" ? "surface" : "palm";
+  setPlacementMode(nextMode);
+  if (nextMode === "surface") {
+    motionPromise.then((ok) => {
+      if (!ok && placementMode === "surface") {
+        showToast(
+          isJaUi
+            ? "モーションセンサーが使えません。ドラッグで位置を調整してください"
+            : "Motion sensor unavailable. Drag to position the avatar.",
+          3000,
+        );
+      }
+    });
+  }
 });
 
 function updateSurfaceFromPointer(ev) {
