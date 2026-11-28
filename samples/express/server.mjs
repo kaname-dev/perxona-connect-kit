@@ -1438,7 +1438,13 @@ app.post("/api/stt", async (req, res) => {
     typeof mimeType === "string" && mimeType.startsWith("audio/")
       ? mimeType.split(";")[0]
       : "audio/webm";
-  const ext = safeMime.includes("mp4") || safeMime.includes("m4a") ? "m4a" : "webm";
+  const ext = safeMime.includes("mp4") || safeMime.includes("m4a")
+    ? "m4a"
+    : safeMime.includes("mpeg") || safeMime.includes("mp3")
+      ? "mp3"
+      : safeMime.includes("wav")
+        ? "wav"
+        : "webm";
 
   try {
     const form = new FormData();
@@ -1451,8 +1457,13 @@ app.post("/api/stt", async (req, res) => {
       body: form,
     });
     if (!upstream.ok) {
-      console.error(`POST /api/stt → ${upstream.status}: ElevenLabs STT failed`);
-      res.status(502).json({ error: "ElevenLabs STT request failed." });
+      const errBody = await upstream.json().catch(() => ({}));
+      const detail =
+        errBody?.detail?.message ??
+        (typeof errBody?.detail === "string" ? errBody.detail : null) ??
+        `HTTP ${upstream.status}`;
+      console.error(`POST /api/stt → ${upstream.status}: ${formatLogText(detail)}`);
+      res.status(502).json({ error: "ElevenLabs STT request failed.", detail });
       return;
     }
     const data = await upstream.json();
