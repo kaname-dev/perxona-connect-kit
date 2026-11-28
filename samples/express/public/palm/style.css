@@ -101,7 +101,7 @@ body {
   left: 0;
   width: var(--rig-width);
   height: var(--rig-height);
-  transform-origin: 50% 85%;
+  transform-origin: 50% 76%;
   transform-style: preserve-3d;
   will-change: transform, opacity;
   opacity: 0;
@@ -116,9 +116,9 @@ body {
 .palm-shadow {
   position: absolute;
   left: 50%;
-  bottom: 12%;
-  width: 46%;
-  height: 11%;
+  bottom: 22%;
+  width: 42%;
+  height: 9%;
   transform: translateX(-50%);
   border-radius: 50%;
   background: radial-gradient(
@@ -250,6 +250,12 @@ sv-presenter {
 .hud-btn.is-active {
   border-color: rgba(52, 211, 153, 0.6);
   color: #a7f3d0;
+}
+
+.hud-btn--danger {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.24);
+  color: #fecaca;
 }
 
 .badge {

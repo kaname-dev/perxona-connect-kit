@@ -16,7 +16,7 @@
 // ── DOM refs ───────────────────────────────────────────────────────────────
 
 /** @type {HTMLElement & import('@perxona/presenter-types').IPresentationWidget} */
-const presenter = document.getElementById("presenter");
+let presenter = document.getElementById("presenter");
 const stage = document.getElementById("stage");
 const cameraVideo = /** @type {HTMLVideoElement} */ (
   document.getElementById("camera-video")
@@ -41,6 +41,9 @@ const arModeBtn = /** @type {HTMLButtonElement} */ (
 );
 const cameraFlipBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("camera-flip-btn")
+);
+const endSessionBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("end-session-btn")
 );
 
 const chatHud = document.getElementById("chat-hud");
@@ -75,17 +78,17 @@ const HAND_MODEL_URL =
 const RIG_WIDTH = 320;
 const RIG_HEIGHT = 480;
 const RIG_ANCHOR_X = RIG_WIDTH * 0.5;
-const RIG_ANCHOR_Y = RIG_HEIGHT * 0.85;
+const RIG_ANCHOR_Y = RIG_HEIGHT * 0.76;
 const PALM_LOST_GRACE_MS = 220;
 
-// 3D Camera Orbit defaults for grounded miniature depth
+// 3D Camera Orbit defaults: pulled back enough so full head-to-toe fits cleanly
 const BASE_ORBIT = {
   target: { bone: "hips" },
-  distance: 2.35,
-  yaw: -10,
-  pitch: 14,
+  distance: 3.15,
+  yaw: 0,
+  pitch: 12,
   roll: 0,
-  fov: 36,
+  fov: 38,
 };
 const ORBIT_MIN_INTERVAL_MS = 45;
 
@@ -411,17 +414,17 @@ function computeHandOrbit(worldLandmarks, mirrored) {
     nz = -nz;
   }
 
-  // Yaw: twisting the palm left/right rotates the 3D view around the avatar
-  const yaw = clamp(Math.atan2(nx, -nz) * RAD_TO_DEG * 1.15, -55, 55);
+  // Yaw: keep subtle so tilting the hand doesn't spin the avatar sideways
+  const yaw = clamp(Math.atan2(nx, -nz) * RAD_TO_DEG * 0.35, -22, 22);
 
   // Pitch: laying the palm flat raises the camera angle (looking down at the avatar)
   // MediaPipe Y points downward, so an upward-facing palm has ny < 0 -> positive pitch
   const palmUpTilt = Math.asin(clamp(-ny, -0.95, 0.95)) * RAD_TO_DEG;
-  const pitch = clamp(12 + palmUpTilt * 0.65, -8, 48);
+  const pitch = clamp(10 + palmUpTilt * 0.6, -6, 44);
 
-  // Roll: subtle side-to-side tilt of the hand plane (clamped tightly so camera tilt never tips avatar over)
+  // Roll: tilt the avatar to stay perpendicular to the palm plane
   const acrossTilt = Math.atan2(uy, Math.abs(ux) + 1e-4) * RAD_TO_DEG;
-  const roll = clamp(acrossTilt * 0.35, -16, 16);
+  const roll = clamp(-acrossTilt * 0.85, -35, 35);
 
   return { yaw, pitch, roll };
 }
@@ -534,15 +537,13 @@ function startTrackingLoop() {
       const p9 = landmarkToScreen(landmarks[9], vw, vh, cw, ch, mirrored);
       const p17 = landmarkToScreen(landmarks[17], vw, vh, cw, ch, mirrored);
 
-      // Anchor feet near center of palm (centroid of 0, 5, 17 shifted slightly toward 9)
-      const cx = (p0.x + p5.x + p17.x) / 3;
-      const cy = (p0.y + p5.y + p17.y) / 3;
-      const rawFootX = cx + (p9.x - p0.x) * 0.08;
-      const rawFootY = cy + (p9.y - p0.y) * 0.08;
+      // Anchor feet directly on the palm center (centroid of 0, 5, 17)
+      const rawFootX = (p0.x + p5.x + p17.x) / 3;
+      const rawFootY = (p0.y + p5.y + p17.y) / 3;
 
       // Palm width (index MCP to pinky MCP, ~8cm real world) drives scale
       const palmWidthPx = Math.hypot(p5.x - p17.x, p5.y - p17.y);
-      const rawScale = clamp((palmWidthPx * 2.5) / RIG_WIDTH, 0.38, 2.1);
+      const rawScale = clamp((palmWidthPx * 2.2) / RIG_WIDTH, 0.38, 1.9);
 
       if (!palmVisible) resetPoseFilters();
 
@@ -693,70 +694,136 @@ function inferEmotion(text) {
 
 // ── Presenter events (registered BEFORE initializeWithConnectKey) ──────────
 
-presenter.addEventListener(
-  "PRESENTER_STATUS",
-  (/** @type {CustomEvent<PresenterStatusEvent>} */ e) => {
-    const { status, message } = e.detail ?? {};
-    if (status === "Initializing") {
-      setStatus("アバター起動中…", "busy");
-      return;
-    }
-    if (status === "Failed") {
-      presenterReady = false;
-      isLaunching = false;
-      setStatus("起動失敗", "error");
-      startOverlay.hidden = false;
-      startBtn.disabled = false;
-      startBtn.textContent = "もう一度試す";
-      startHint.textContent = message
-        ? `エラー: ${message}`
-        : "アバターの起動に失敗しました。もう一度タップしてください。";
-      return;
-    }
-    if (status === "Ready") {
-      presenterReady = true;
-      isLaunching = false;
-      startOverlay.hidden = true;
-      chatHud.hidden = false;
-      setStatus("準備完了", "ready");
-      presenter.updateCameraAngle?.("fullbody");
-      applyDefault3DOrbit();
-      syncControls();
-
-      if (cameraStream && handLandmarker) {
-        setArTrackingMode(true);
+function attachPresenterListeners(el) {
+  el.addEventListener(
+    "PRESENTER_STATUS",
+    (/** @type {CustomEvent<PresenterStatusEvent>} */ e) => {
+      if (el !== presenter) return;
+      const { status, message } = e.detail ?? {};
+      if (status === "Initializing") {
+        setStatus("アバター起動中…", "busy");
+        return;
       }
+      if (status === "Failed") {
+        presenterReady = false;
+        isLaunching = false;
+        setStatus("起動失敗", "error");
+        startOverlay.hidden = false;
+        startBtn.disabled = false;
+        startBtn.textContent = "もう一度試す";
+        startHint.textContent = message
+          ? `エラー: ${message}`
+          : "アバターの起動に失敗しました。もう一度タップしてください。";
+        return;
+      }
+      if (status === "Ready") {
+        presenterReady = true;
+        isLaunching = false;
+        startOverlay.hidden = true;
+        chatHud.hidden = false;
+        endSessionBtn.hidden = false;
+        setStatus("準備完了", "ready");
+        presenter.updateCameraAngle?.("fullbody");
+        applyDefault3DOrbit();
+        syncControls();
 
-      appendMessage("assistant", GREETING);
-      speak(GREETING, { emotion: "joy", intensity: "neutral" }).then(
-        (queued) => {
-          if (!queued) setSpeaking(false);
-        },
-      );
-    }
-  },
-);
+        if (cameraStream && handLandmarker) {
+          setArTrackingMode(true);
+        }
 
-presenter.addEventListener(
-  "PERFORMANCE_STATE",
-  (/** @type {CustomEvent<PerformanceStateEvent>} */ e) => {
-    const state = e.detail?.state;
-    if (state) console.debug("[Palm] PERFORMANCE_STATE:", state);
-  },
-);
+        appendMessage("assistant", GREETING);
+        speak(GREETING, { emotion: "joy", intensity: "neutral" }).then(
+          (queued) => {
+            if (!queued) setSpeaking(false);
+          },
+        );
+      }
+    },
+  );
 
-presenter.addEventListener("ALL_PERFORMANCE_FINISHED", () => {
-  setSpeaking(false);
-});
+  el.addEventListener(
+    "PERFORMANCE_STATE",
+    (/** @type {CustomEvent<PerformanceStateEvent>} */ e) => {
+      const state = e.detail?.state;
+      if (state) console.debug("[Palm] PERFORMANCE_STATE:", state);
+    },
+  );
 
-presenter.addEventListener("CONNECT_KEY_REJECTED", () => {
-  setStatus("キーエラー", "error");
+  el.addEventListener("ALL_PERFORMANCE_FINISHED", () => {
+    if (el !== presenter) return;
+    setSpeaking(false);
+  });
+
+  el.addEventListener("CONNECT_KEY_REJECTED", () => {
+    if (el !== presenter) return;
+    setStatus("キーエラー", "error");
+    startOverlay.hidden = false;
+    startBtn.disabled = false;
+    startBtn.textContent = "タップして開始";
+    startHint.textContent =
+      "Connect APIキーが拒否されました。設定を確認してください。";
+  });
+}
+
+attachPresenterListeners(presenter);
+
+// ── End session (stop camera, speech & presenter to save credits/tokens) ───
+
+function endSession() {
+  if (isListening && recognition) {
+    try {
+      recognition.stop();
+    } catch {}
+    stopListening();
+  }
+
+  stopTrackingLoop();
+  stopCamera();
+  arTrackingEnabled = false;
+  palmVisible = false;
+  avatarLayer.classList.remove("is-ar");
+  avatarLayer.classList.add("is-fixed");
+  avatarRig.classList.remove("is-visible");
+  avatarRig.style.transform = "";
+  palmGuide.hidden = true;
+
+  try {
+    presenter.interruptPresentation?.();
+    presenter.disconnect?.();
+    presenter.dispose?.();
+  } catch (err) {
+    console.debug("[Palm] Presenter cleanup:", err);
+  }
+
+  // Replace <sv-presenter> with a fresh uninitialized element so WebGL & sockets stop
+  const fresh = /** @type {typeof presenter} */ (
+    document.createElement("sv-presenter")
+  );
+  fresh.id = "presenter";
+  presenter.replaceWith(fresh);
+  presenter = fresh;
+  attachPresenterListeners(presenter);
+
+  presenterReady = false;
+  isLaunching = false;
+  isSpeaking = false;
+  isAwaitingReply = false;
+
+  chatHud.hidden = true;
+  arModeBtn.hidden = true;
+  cameraFlipBtn.hidden = true;
+  endSessionBtn.hidden = true;
+  emotionBadge.hidden = true;
+
   startOverlay.hidden = false;
   startBtn.disabled = false;
-  startBtn.textContent = "タップして開始";
+  startBtn.textContent = "もう一度開始";
   startHint.textContent =
-    "Connect APIキーが拒否されました。設定を確認してください。";
-});
+    "セッションを停止しました（クレジット・カメラ停止中）";
+  setStatus("停止中", "idle");
+}
+
+endSessionBtn.addEventListener("click", endSession);
 
 // ── Speak / Interrupt ──────────────────────────────────────────────────────
 
