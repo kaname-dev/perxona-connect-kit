@@ -195,6 +195,8 @@ let lastOrbitValues = { yaw: BASE_ORBIT.yaw, pitch: BASE_ORBIT.pitch, roll: 0 };
 let lastRawOrbit = null;
 let calibrationOffset = { yaw: 0, pitch: 0, roll: 0 };
 let deviceRollDeg = 0; // phone's horizontal tilt from DeviceOrientationEvent
+let deviceAlphaDeg = null;
+let deviceBetaDeg = null;
 let orientationListening = false;
 let toastTimer = null;
 
@@ -636,10 +638,20 @@ async function startDeviceOrientation() {
       if (perm !== "granted") return;
     }
     window.addEventListener("deviceorientation", (e) => {
-      if (typeof e.gamma !== "number" || Number.isNaN(e.gamma)) return;
-      // Smooth phone horizontal tilt (gamma: left/right roll in portrait)
-      const g = clamp(e.gamma, -45, 45);
-      deviceRollDeg = deviceRollDeg * 0.8 + g * 0.2;
+      if (typeof e.gamma === "number" && !Number.isNaN(e.gamma)) {
+        // Smooth phone horizontal tilt (gamma: left/right roll in portrait)
+        const g = clamp(e.gamma, -45, 45);
+        deviceRollDeg = deviceRollDeg * 0.8 + g * 0.2;
+      }
+      if (typeof e.alpha === "number" && !Number.isNaN(e.alpha)) {
+        deviceAlphaDeg = e.alpha;
+      }
+      if (typeof e.beta === "number" && !Number.isNaN(e.beta)) {
+        deviceBetaDeg = e.beta;
+      }
+      if (placementMode === "surface" && !isHoldingAvatar) {
+        renderSurfaceAvatar();
+      }
     });
     orientationListening = true;
   } catch (err) {
@@ -1494,8 +1506,21 @@ async function bootstrap() {
 // ── Surface Placement Mode (Desk / Table, Hold-to-Move + Depth) ────────────
 
 let placementMode = "palm"; // "palm" | "surface"
-let surfacePos = { x: 0.5, y: 0.56 };
+let surfacePos = { x: 0.5, y: 0.64 };
+let surfaceAnchorGyro = { alpha: null, beta: null };
 let surfaceUserScale = 1.0;
+
+function angleDiffDeg(a, b) {
+  let d = ((a - b + 540) % 360) - 180;
+  return d;
+}
+
+function captureSurfaceGyroAnchor() {
+  surfaceAnchorGyro = {
+    alpha: deviceAlphaDeg,
+    beta: deviceBetaDeg,
+  };
+}
 let isHoldingAvatar = false;
 let holdTimer = null;
 let holdPointerId = null;
@@ -1512,8 +1537,25 @@ function computeDepthScale() {
 
 function renderSurfaceAvatar() {
   const rect = stage.getBoundingClientRect();
-  const x = rect.width * surfacePos.x;
-  const y = rect.height * surfacePos.y;
+  let gyroOffsetX = 0;
+  let gyroOffsetY = 0;
+  if (
+    surfaceAnchorGyro.alpha !== null &&
+    deviceAlphaDeg !== null &&
+    surfaceAnchorGyro.beta !== null &&
+    deviceBetaDeg !== null
+  ) {
+    // Camera ~55 deg FOV: turning phone right (alpha decreases) moves anchored avatar left
+    const dYaw = angleDiffDeg(deviceAlphaDeg, surfaceAnchorGyro.alpha);
+    const dPitch = deviceBetaDeg - surfaceAnchorGyro.beta;
+    const pxPerDegX = rect.width / 52;
+    const pxPerDegY = rect.height / 68;
+    gyroOffsetX = dYaw * pxPerDegX;
+    gyroOffsetY = dPitch * pxPerDegY;
+  }
+
+  const x = rect.width * surfacePos.x + gyroOffsetX;
+  const y = rect.height * surfacePos.y + gyroOffsetY;
   const scale = computeDepthScale();
   const tx = x - RIG_ANCHOR_X;
   const ty = y - RIG_ANCHOR_Y;
@@ -1533,6 +1575,7 @@ function setPlacementMode(mode, silent = false) {
   if (isSurface) {
     surfacePos = { x: 0.5, y: 0.64 };
     surfaceUserScale = 1.0;
+    captureSurfaceGyroAnchor();
     avatarLayer.classList.add("is-ar");
     avatarLayer.classList.remove("is-fixed");
     applyDefault3DOrbit();
@@ -1564,6 +1607,7 @@ function updateSurfaceFromPointer(ev) {
   const rect = stage.getBoundingClientRect();
   surfacePos.x = clamp((ev.clientX - rect.left) / rect.width, 0.12, 0.88);
   surfacePos.y = clamp((ev.clientY - rect.top) / rect.height, 0.22, 0.86);
+  captureSurfaceGyroAnchor();
   renderSurfaceAvatar();
 }
 
