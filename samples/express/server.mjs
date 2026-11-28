@@ -1287,7 +1287,9 @@ const PALM_CHATBOT_NAME = `${APP_MANAGED_CHATBOT_PREFIX}Palm Companion`;
 const PALM_CHATBOT_INSTRUCTIONS =
   "あなたはユーザーの手のひらの上に住んでいる、小さくて親しみやすいAIコンパニオンです。" +
   "人には少し相談しにくいことも気軽に話せる、やさしく明るい相棒として寄り添ってください。" +
-  "返答は音声でそのまま読み上げられるため、必ず1〜2文の短い自然な話し言葉（ユーザーと同じ言語）で答え、" +
+  "【言語】ユーザーが話しかけた言語で必ず返答してください。日本語で話しかけられたら日本語で、" +
+  "英語で話しかけられたら英語で、その他の言語ならその言語で答えます。言語を混ぜないでください。" +
+  "返答は音声でそのまま読み上げられるため、1〜2文の短い自然な話し言葉で答え、" +
   "箇条書きやマークダウン記号は一切使わないでください。";
 
 let palmChatbotIdPromise = null;
@@ -1297,7 +1299,22 @@ async function ensurePalmChatbotId() {
     const existing = items.find(
       (b) => b.name === PALM_CHATBOT_NAME && b.status !== "disabled",
     );
-    if (existing?.id) return existing.id;
+    if (existing?.id) {
+      // Keep the persona in sync with this file: an already-created chatbot
+      // would otherwise keep the instructions it was first created with.
+      try {
+        await api.updateChatbot(
+          existing.id,
+          { custom_instructions: PALM_CHATBOT_INSTRUCTIONS },
+          CONNECT_SECRET_KEY,
+        );
+      } catch (err) {
+        console.warn(
+          `WARNING: could not sync Palm chatbot instructions: ${formatLogText(err.message)}`,
+        );
+      }
+      return existing.id;
+    }
     const created = await api.createChatbot(
       {
         name: PALM_CHATBOT_NAME,

@@ -190,12 +190,6 @@ sv-presenter {
   color: #fecaca;
 }
 
-.circle-btn--lang {
-  font-size: 0.78rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-
 /* ── Guide & Toast ──────────────────────────────────────────────────────── */
 
 .palm-guide,
@@ -439,10 +433,6 @@ sv-presenter {
 .mic-btn.is-live {
   background: var(--ok);
   color: #06281c;
-}
-
-.mic-btn.needs-tap {
-  box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.75);
 }
 
 .mic-btn.is-listening {
