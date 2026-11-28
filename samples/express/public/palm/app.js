@@ -230,6 +230,7 @@ function syncControls() {
   sendBtn.disabled = busy || !canChat();
   stopBtn.hidden = !isSpeaking;
 
+  micBtn.classList.toggle("needs-tap", micNeedsTap);
   micBtn.classList.toggle("is-live", liveVoiceEnabled && !isListening);
   micBtn.classList.toggle("is-listening", isListening);
   micIcon.textContent = liveVoiceEnabled ? "mic" : "mic_off";
@@ -979,6 +980,9 @@ const SpeechRecognitionCtor =
 // leaves it silently dead after the first turn (the "only the first input works" bug).
 let recognition = null;
 let lastStartAt = 0;
+// iOS Safari only lets the mic start from a user tap. When the browser refuses an
+// automatic start we wait for the next tap instead of retrying forever.
+let micNeedsTap = false;
 
 function clearMicResumeTimer() {
   if (resumeMicTimer) {
@@ -1002,6 +1006,9 @@ function startListening() {
   if (!SpeechRecognitionCtor || isListening || isSpeaking || isAwaitingReply || !presenterReady) {
     return;
   }
+  if (micNeedsTap) return;
+  // A start was just requested (e.g. by a tap and the watchdog at once): don't restart it
+  if (recognition && Date.now() - lastStartAt < 400) return;
   if (recognition) {
     // Retire the previous session; its late events are ignored by the identity check
     const old = recognition;
@@ -1055,9 +1062,10 @@ function createRecognition() {
     presenter.setListening?.(false);
     syncControls();
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-      liveVoiceEnabled = false;
+      // The browser wants a user gesture (or permission) before listening again
+      micNeedsTap = true;
       syncControls();
-      showToast("マイクの許可がありません（設定をご確認ください）", 3000);
+      showToast("画面をタップするとマイクが再開します", 3000);
       return;
     }
     // "aborted" is our own stop; everything else is shown once so it can be diagnosed
@@ -1134,7 +1142,22 @@ langBtn.addEventListener("click", () => {
 if (SpeechRecognitionCtor) {
   micBtn.hidden = false;
 
+  // Any tap on the screen can (re)start the mic when the browser asked for one.
+  // Started synchronously inside the tap so iOS accepts it.
+  document.addEventListener(
+    "pointerdown",
+    () => {
+      if (!micNeedsTap || !liveVoiceEnabled || isSpeaking || isAwaitingReply) return;
+      micNeedsTap = false;
+      clearMicResumeTimer();
+      startListening();
+      syncControls();
+    },
+    true,
+  );
+
   micBtn.addEventListener("click", () => {
+    micNeedsTap = false;
     liveVoiceEnabled = !liveVoiceEnabled;
     if (liveVoiceEnabled) {
       if (!isSpeaking && !isAwaitingReply) {

@@ -441,6 +441,10 @@ sv-presenter {
   color: #06281c;
 }
 
+.mic-btn.needs-tap {
+  box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.75);
+}
+
 .mic-btn.is-listening {
   background: var(--danger);
   color: #fff;
