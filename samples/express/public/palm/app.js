@@ -725,7 +725,10 @@ function attachOrientationListener() {
         deviceBetaDeg = e.beta;
       }
       if (placementMode === "surface") {
-        // Orientation roll is still tracked; spatial anchor uses visual optical flow
+        if (surfaceAnchorDir === null && deviceAlphaDeg !== null && deviceBetaDeg !== null) {
+          captureSurfaceGyroAnchor();
+        }
+        if (!isHoldingAvatar) renderSurfaceAvatar();
       }
     });
     orientationListening = true;
@@ -787,12 +790,7 @@ function startTrackingLoop() {
 
   const tick = (now) => {
     trackingRafId = requestAnimationFrame(tick);
-    if (placementMode === "surface") {
-      if (cameraVideo.readyState >= 2) {
-        updateSurfaceOpticalFlow();
-      }
-      return;
-    }
+    if (placementMode === "surface") return;
     if (!arTrackingEnabled || !handLandmarker || cameraVideo.readyState < 2) {
       return;
     }
@@ -1604,11 +1602,12 @@ async function bootstrap() {
   }
 }
 
-// ── Surface Placement Mode (Visual Optical-Flow Spatial Anchor + Hold-to-Move) ──
+// ── Surface Placement Mode (iOS & Android 3D Gyro Spatial Anchor) ──────────
 
 let placementMode = "palm"; // "palm" | "surface"
 let surfacePos = { x: 0.5, y: 0.64 };
 let surfaceUserScale = 1.0;
+let surfaceAnchorDir = null; // 3D unit vector in world space
 let isHoldingAvatar = false;
 let holdTimer = null;
 let holdPointerId = null;
@@ -1616,76 +1615,62 @@ const activePointers = new Map();
 let pinchStartDist = 0;
 let pinchStartScale = 1.0;
 
-// Lightweight optical flow (64x48) to anchor avatar to real-world background
-const FLOW_W = 64;
-const FLOW_H = 48;
-const flowCanvas = document.createElement("canvas");
-flowCanvas.width = FLOW_W;
-flowCanvas.height = FLOW_H;
-const flowCtx = flowCanvas.getContext("2d", { willReadFrequently: true });
-let prevLuma = null;
-let surfaceFlowOffset = { x: 0, y: 0 };
+const DEG2RAD = Math.PI / 180;
 
-function resetOpticalFlow() {
-  prevLuma = null;
-  surfaceFlowOffset = { x: 0, y: 0 };
+// Build 3x3 rotation matrix (device -> world) from DeviceOrientation Z-X'-Y'' (alpha, beta, gamma)
+function getDeviceToWorldMatrix(alphaDeg, betaDeg, gammaDeg) {
+  const a = alphaDeg * DEG2RAD;
+  const b = betaDeg * DEG2RAD;
+  const g = gammaDeg * DEG2RAD;
+  const cZ = Math.cos(a), sZ = Math.sin(a);
+  const cX = Math.cos(b), sX = Math.sin(b);
+  const cY = Math.cos(g), sY = Math.sin(g);
+
+  return [
+    cZ * cY - sZ * sX * sY, -cX * sZ, cY * sZ * sX + cZ * sY,
+    cY * sZ + cZ * sX * sY,  cZ * cX, sZ * sY - cZ * cY * sX,
+    -cX * sY,                sX,      cX * cY,
+  ];
 }
 
-function updateSurfaceOpticalFlow() {
-  if (!flowCtx || isHoldingAvatar) {
-    prevLuma = null;
+function mulMat3Vec3(m, v) {
+  return [
+    m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+    m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+    m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+  ];
+}
+
+function mulMat3TransposeVec3(m, v) {
+  return [
+    m[0] * v[0] + m[3] * v[1] + m[6] * v[2],
+    m[1] * v[0] + m[4] * v[1] + m[7] * v[2],
+    m[2] * v[0] + m[5] * v[1] + m[8] * v[2],
+  ];
+}
+
+function getCameraFovTan(rect) {
+  // Portrait rear camera vertical FOV ~62 deg
+  const tanHalfY = Math.tan((62 * DEG2RAD) / 2);
+  const tanHalfX = tanHalfY * (rect.width / Math.max(1, rect.height));
+  return { tanHalfX, tanHalfY };
+}
+
+function captureSurfaceGyroAnchor() {
+  if (deviceAlphaDeg === null || deviceBetaDeg === null) {
+    surfaceAnchorDir = null;
     return;
   }
-  flowCtx.drawImage(cameraVideo, 0, 0, FLOW_W, FLOW_H);
-  const data = flowCtx.getImageData(0, 0, FLOW_W, FLOW_H).data;
-  const luma = new Uint8Array(FLOW_W * FLOW_H);
-  for (let i = 0, j = 0; i < luma.length; i++, j += 4) {
-    luma[i] = (data[j] * 77 + data[j + 1] * 150 + data[j + 2] * 29) >> 8;
-  }
-
-  if (prevLuma) {
-    // Block-match central region (x: 16..48, y: 12..36) within +/- 6px search
-    const SEARCH = 6;
-    const X0 = 16;
-    const X1 = 48;
-    const Y0 = 12;
-    const Y1 = 36;
-    let bestDx = 0;
-    let bestDy = 0;
-    let bestSad = Infinity;
-    let zeroSad = 0;
-
-    for (let dy = -SEARCH; dy <= SEARCH; dy++) {
-      for (let dx = -SEARCH; dx <= SEARCH; dx++) {
-        let sad = 0;
-        for (let y = Y0; y < Y1; y += 2) {
-          const prevRow = y * FLOW_W;
-          const curRow = (y + dy) * FLOW_W + dx;
-          for (let x = X0; x < X1; x += 2) {
-            sad += Math.abs(prevLuma[prevRow + x] - luma[curRow + x]);
-          }
-        }
-        if (dx === 0 && dy === 0) zeroSad = sad;
-        if (sad < bestSad) {
-          bestSad = sad;
-          bestDx = dx;
-          bestDy = dy;
-        }
-      }
-    }
-
-    // Apply shift only if match is meaningfully better than zero motion
-    if ((bestDx !== 0 || bestDy !== 0) && bestSad < zeroSad * 0.92) {
-      const rect = stage.getBoundingClientRect();
-      const mirrored = currentFacingMode === "user";
-      const dxPx = (bestDx / FLOW_W) * rect.width * (mirrored ? -1 : 1);
-      const dyPx = (bestDy / FLOW_H) * rect.height;
-      surfaceFlowOffset.x += dxPx;
-      surfaceFlowOffset.y += dyPx;
-      renderSurfaceAvatar();
-    }
-  }
-  prevLuma = luma;
+  const rect = stage.getBoundingClientRect();
+  const { tanHalfX, tanHalfY } = getCameraFovTan(rect);
+  // Screen normalized (-1..1) -> camera ray (device frame: +X right, +Y up, -Z forward)
+  const ndcX = (surfacePos.x - 0.5) * 2;
+  const ndcY = (0.5 - surfacePos.y) * 2;
+  const rayCam = [ndcX * tanHalfX, ndcY * tanHalfY, -1];
+  const len = Math.hypot(rayCam[0], rayCam[1], rayCam[2]);
+  const unitCam = [rayCam[0] / len, rayCam[1] / len, rayCam[2] / len];
+  const R = getDeviceToWorldMatrix(deviceAlphaDeg, deviceBetaDeg, deviceRollDeg || 0);
+  surfaceAnchorDir = mulMat3Vec3(R, unitCam);
 }
 
 function computeDepthScale() {
@@ -1697,14 +1682,34 @@ function computeDepthScale() {
 
 function renderSurfaceAvatar() {
   const rect = stage.getBoundingClientRect();
-  const x = rect.width * surfacePos.x + surfaceFlowOffset.x;
-  const y = rect.height * surfacePos.y + surfaceFlowOffset.y;
+  let x = rect.width * surfacePos.x;
+  let y = rect.height * surfacePos.y;
+  let behindCamera = false;
+
+  if (
+    surfaceAnchorDir !== null &&
+    deviceAlphaDeg !== null &&
+    deviceBetaDeg !== null
+  ) {
+    const R = getDeviceToWorldMatrix(deviceAlphaDeg, deviceBetaDeg, deviceRollDeg || 0);
+    const local = mulMat3TransposeVec3(R, surfaceAnchorDir);
+    if (local[2] >= -0.08) {
+      behindCamera = true;
+    } else {
+      const { tanHalfX, tanHalfY } = getCameraFovTan(rect);
+      const ndcX = local[0] / (-local[2] * tanHalfX);
+      const ndcY = local[1] / (-local[2] * tanHalfY);
+      x = (0.5 + ndcX * 0.5) * rect.width;
+      y = (0.5 - ndcY * 0.5) * rect.height;
+    }
+  }
+
   const scale = computeDepthScale();
   const tx = x - RIG_ANCHOR_X;
   const ty = y - RIG_ANCHOR_Y;
   avatarRig.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`;
   palmShadow.style.transform = `translateX(-50%) scale(${(scale * 1.05).toFixed(3)}, ${(scale * 0.85).toFixed(3)})`;
-  avatarRig.classList.add("is-visible");
+  avatarRig.classList.toggle("is-visible", !behindCamera);
   palmGuide.hidden = true;
 }
 
@@ -1718,7 +1723,7 @@ function setPlacementMode(mode, silent = false) {
   if (isSurface) {
     surfacePos = { x: 0.5, y: 0.64 };
     surfaceUserScale = 1.0;
-    resetOpticalFlow();
+    captureSurfaceGyroAnchor();
     avatarLayer.classList.add("is-ar");
     avatarLayer.classList.remove("is-fixed");
     applyDefault3DOrbit();
@@ -1731,7 +1736,7 @@ function setPlacementMode(mode, silent = false) {
       );
     }
   } else if (arTrackingEnabled) {
-    resetOpticalFlow();
+    surfaceAnchorDir = null;
     palmVisible = false;
     avatarRig.classList.remove("is-visible", "is-holding");
     palmGuide.hidden = false;
@@ -1743,8 +1748,21 @@ function setPlacementMode(mode, silent = false) {
 }
 
 placeBtn.addEventListener("click", () => {
+  const motionPromise = requestOrientationAccess();
   const nextMode = placementMode === "palm" ? "surface" : "palm";
   setPlacementMode(nextMode);
+  if (nextMode === "surface") {
+    motionPromise.then((ok) => {
+      if (!ok && placementMode === "surface") {
+        showToast(
+          isJaUi
+            ? "モーションセンサーが使えません。ドラッグで位置を調整してください"
+            : "Motion sensor unavailable. Drag to position the avatar.",
+          3000,
+        );
+      }
+    });
+  }
 });
 
 function updateSurfaceFromPointer(ev) {
@@ -1752,7 +1770,7 @@ function updateSurfaceFromPointer(ev) {
   const rect = stage.getBoundingClientRect();
   surfacePos.x = clamp((ev.clientX - rect.left) / rect.width, 0.12, 0.88);
   surfacePos.y = clamp((ev.clientY - rect.top) / rect.height, 0.22, 0.86);
-  resetOpticalFlow();
+  captureSurfaceGyroAnchor();
   renderSurfaceAvatar();
 }
 
