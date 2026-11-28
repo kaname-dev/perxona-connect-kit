@@ -1515,7 +1515,9 @@ function renderSurfaceAvatar() {
   const x = rect.width * surfacePos.x;
   const y = rect.height * surfacePos.y;
   const scale = computeDepthScale();
-  avatarRig.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`;
+  const tx = x - RIG_ANCHOR_X;
+  const ty = y - RIG_ANCHOR_Y;
+  avatarRig.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`;
   palmShadow.style.transform = `translateX(-50%) scale(${(scale * 1.05).toFixed(3)}, ${(scale * 0.85).toFixed(3)})`;
   avatarRig.classList.add("is-visible");
   palmGuide.hidden = true;
@@ -1526,9 +1528,10 @@ function setPlacementMode(mode, silent = false) {
   const isSurface = mode === "surface";
   placeBtn.classList.toggle("is-active", isSurface);
   placeIcon.textContent = isSurface ? "back_hand" : "push_pin";
+  stage.style.touchAction = isSurface ? "none" : "";
 
   if (isSurface) {
-    surfacePos = { x: 0.5, y: 0.56 };
+    surfacePos = { x: 0.5, y: 0.64 };
     surfaceUserScale = 1.0;
     avatarLayer.classList.add("is-ar");
     avatarLayer.classList.remove("is-fixed");
