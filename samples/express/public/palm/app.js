@@ -24,10 +24,32 @@ const palmShadow = document.getElementById("palm-shadow");
 const palmGuide = document.getElementById("palm-guide");
 const toastEl = document.getElementById("toast");
 
+const topLeftActions = document.getElementById("top-left-actions");
+const menuBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("menu-btn")
+);
 const topActions = document.getElementById("top-actions");
+const placeBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("place-btn")
+);
+const placeIcon = document.getElementById("place-icon");
 const calibrateBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("calibrate-btn")
 );
+const drawerBackdrop = document.getElementById("drawer-backdrop");
+const historyDrawer = document.getElementById("history-drawer");
+const drawerBackBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("drawer-back-btn")
+);
+const drawerCloseBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("drawer-close-btn")
+);
+const drawerTitle = document.getElementById("drawer-title");
+const drawerListView = document.getElementById("drawer-list-view");
+const sessionListEl = document.getElementById("session-list");
+const drawerEmptyEl = document.getElementById("drawer-empty");
+const drawerDetailView = document.getElementById("drawer-detail-view");
+const detailMessagesEl = document.getElementById("detail-messages");
 const cameraFlipBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("camera-flip-btn")
 );
@@ -257,6 +279,7 @@ function appendMessage(role, text) {
   li.textContent = text;
   chatLog.append(li);
   chatLog.scrollTop = chatLog.scrollHeight;
+  recordSessionMessage(role, text);
 }
 
 function canChat() {
@@ -668,6 +691,7 @@ function startTrackingLoop() {
 
   const tick = (now) => {
     trackingRafId = requestAnimationFrame(tick);
+    if (placementMode === "surface") return;
     if (!arTrackingEnabled || !handLandmarker || cameraVideo.readyState < 2) {
       return;
     }
@@ -824,7 +848,9 @@ function attachPresenterListeners(el) {
         presenterReady = true;
         isLaunching = false;
         startOverlay.hidden = true;
+        topLeftActions.hidden = false;
         topActions.hidden = false;
+        startNewHistorySession();
         chatHud.hidden = false;
         presenter.updateCameraAngle?.("fullbody");
         applyDefault3DOrbit();
@@ -898,7 +924,10 @@ function endSession() {
   isSpeaking = false;
   isAwaitingReply = false;
 
+  topLeftActions.hidden = true;
   topActions.hidden = true;
+  closeHistoryDrawer();
+  setPlacementMode("palm", true);
   chatHud.hidden = true;
   cameraFlipBtn.hidden = true;
 
@@ -1451,5 +1480,221 @@ async function bootstrap() {
     startHint.textContent = err.message;
   }
 }
+
+// ── Surface Placement Mode (Desk / Table) ──────────────────────────────────
+
+let placementMode = "palm"; // "palm" | "surface"
+let surfacePos = { x: 0.5, y: 0.62 };
+let isDraggingSurface = false;
+
+function renderSurfaceAvatar() {
+  const rect = stage.getBoundingClientRect();
+  const x = rect.width * surfacePos.x;
+  const y = rect.height * surfacePos.y;
+  avatarRig.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scale(1)`;
+  palmShadow.style.transform = `translateX(-50%) scale(1.05, 0.85)`;
+  avatarRig.classList.add("is-visible");
+  palmGuide.hidden = true;
+}
+
+function setPlacementMode(mode, silent = false) {
+  placementMode = mode;
+  const isSurface = mode === "surface";
+  placeBtn.classList.toggle("is-active", isSurface);
+  placeIcon.textContent = isSurface ? "back_hand" : "push_pin";
+
+  if (isSurface) {
+    avatarLayer.classList.add("is-ar");
+    avatarLayer.classList.remove("is-fixed");
+    applyDefault3DOrbit();
+    renderSurfaceAvatar();
+    if (!silent) {
+      showToast(
+        isJaUi
+          ? "机の上モード：画面タップ・ドラッグで位置調整"
+          : "Desk mode: tap or drag to place anywhere",
+      );
+    }
+  } else if (arTrackingEnabled) {
+    palmVisible = false;
+    avatarRig.classList.remove("is-visible");
+    palmGuide.hidden = false;
+    resetPoseFilters();
+    if (!silent) {
+      showToast(isJaUi ? "手のひら追従モードに戻しました" : "Back to palm mode");
+    }
+  }
+}
+
+placeBtn.addEventListener("click", () => {
+  setPlacementMode(placementMode === "palm" ? "surface" : "palm");
+});
+
+function updateSurfaceFromPointer(ev) {
+  if (placementMode !== "surface") return;
+  const rect = stage.getBoundingClientRect();
+  surfacePos.x = clamp((ev.clientX - rect.left) / rect.width, 0.12, 0.88);
+  surfacePos.y = clamp((ev.clientY - rect.top) / rect.height, 0.25, 0.88);
+  renderSurfaceAvatar();
+}
+
+stage.addEventListener("pointerdown", (ev) => {
+  if (placementMode !== "surface") return;
+  if (ev.target.closest("button, input, form, .history-drawer")) return;
+  isDraggingSurface = true;
+  updateSurfaceFromPointer(ev);
+});
+
+stage.addEventListener("pointermove", (ev) => {
+  if (!isDraggingSurface || placementMode !== "surface") return;
+  updateSurfaceFromPointer(ev);
+});
+
+window.addEventListener("pointerup", () => {
+  isDraggingSurface = false;
+});
+
+window.addEventListener("resize", () => {
+  if (placementMode === "surface") renderSurfaceAvatar();
+});
+
+// ── ChatGPT-style Conversation History Drawer ──────────────────────────────
+
+const HISTORY_KEY = "palm_companion_sessions_v1";
+let currentSessionId = null;
+
+function loadHistorySessions() {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistorySessions(sessions) {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(sessions.slice(0, 50)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function startNewHistorySession() {
+  currentSessionId = `s_${Date.now()}`;
+}
+
+function recordSessionMessage(role, text) {
+  if (!text) return;
+  if (!currentSessionId) startNewHistorySession();
+  const sessions = loadHistorySessions();
+  let session = sessions.find((s) => s.id === currentSessionId);
+  const now = Date.now();
+  if (!session) {
+    session = {
+      id: currentSessionId,
+      title: text.slice(0, 36),
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+    sessions.unshift(session);
+  }
+  if (role === "user" && session.messages.every((m) => m.role !== "user")) {
+    session.title = text.slice(0, 36);
+  }
+  session.updatedAt = now;
+  session.messages.push({ role, text, ts: now });
+  saveHistorySessions(sessions);
+}
+
+function formatShortTime(ts) {
+  try {
+    return new Date(ts).toLocaleString(isJaUi ? "ja-JP" : "en-US", {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function showDrawerListView() {
+  drawerBackBtn.hidden = true;
+  drawerTitle.textContent = isJaUi ? "会話履歴" : "Chat History";
+  drawerDetailView.hidden = true;
+  drawerListView.hidden = false;
+
+  const sessions = loadHistorySessions();
+  sessionListEl.innerHTML = "";
+  drawerEmptyEl.textContent = isJaUi
+    ? "まだ会話履歴がありません"
+    : "No conversations yet";
+  drawerEmptyEl.hidden = sessions.length > 0;
+
+  for (const s of sessions) {
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "session-item";
+
+    const title = document.createElement("span");
+    title.className = "session-item-title";
+    title.textContent = s.title || (isJaUi ? "無題の会話" : "Untitled chat");
+
+    const meta = document.createElement("span");
+    meta.className = "session-item-meta";
+    const countLabel = isJaUi
+      ? `${s.messages.length}件のメッセージ`
+      : `${s.messages.length} messages`;
+    meta.textContent = `${formatShortTime(s.updatedAt || s.createdAt)} · ${countLabel}`;
+
+    btn.append(title, meta);
+    btn.addEventListener("click", () => showDrawerDetailView(s));
+    li.append(btn);
+    sessionListEl.append(li);
+  }
+}
+
+function showDrawerDetailView(session) {
+  drawerBackBtn.hidden = false;
+  drawerTitle.textContent = session.title || (isJaUi ? "会話全文" : "Transcript");
+  drawerListView.hidden = true;
+  drawerDetailView.hidden = false;
+
+  detailMessagesEl.innerHTML = "";
+  for (const m of session.messages) {
+    const li = document.createElement("li");
+    li.className = `detail-msg ${m.role === "user" ? "user" : "assistant"}`;
+    li.textContent = m.text;
+    if (m.ts) {
+      const time = document.createElement("span");
+      time.className = "detail-msg-time";
+      time.textContent = formatShortTime(m.ts);
+      li.append(time);
+    }
+    detailMessagesEl.append(li);
+  }
+  drawerDetailView.scrollTop = drawerDetailView.scrollHeight;
+}
+
+function openHistoryDrawer() {
+  showDrawerListView();
+  drawerBackdrop.hidden = false;
+  historyDrawer.hidden = false;
+}
+
+function closeHistoryDrawer() {
+  drawerBackdrop.hidden = true;
+  historyDrawer.hidden = true;
+}
+
+menuBtn.addEventListener("click", openHistoryDrawer);
+drawerCloseBtn.addEventListener("click", closeHistoryDrawer);
+drawerBackdrop.addEventListener("click", closeHistoryDrawer);
+drawerBackBtn.addEventListener("click", showDrawerListView);
 
 await bootstrap();

@@ -40,8 +40,30 @@
         <!-- Toast feedback (e.g. calibration done) -->
         <div class="toast" id="toast" hidden></div>
 
+        <!-- Top-left hamburger menu button -->
+        <div class="top-left-actions" id="top-left-actions" hidden>
+          <button
+            type="button"
+            class="circle-btn"
+            id="menu-btn"
+            aria-label="会話履歴"
+            title="会話履歴"
+          >
+            <span class="material-symbols-rounded">menu</span>
+          </button>
+        </div>
+
         <!-- Minimal top-right icon toolbar -->
         <div class="top-actions" id="top-actions" hidden>
+          <button
+            type="button"
+            class="circle-btn"
+            id="place-btn"
+            aria-label="机の上に置く"
+            title="机の上に固定 / 手のひら追従"
+          >
+            <span class="material-symbols-rounded" id="place-icon">push_pin</span>
+          </button>
           <button
             type="button"
             class="circle-btn"
@@ -144,6 +166,26 @@
           </button>
         </form>
       </section>
+      <!-- ChatGPT-style History Drawer -->
+      <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+      <aside class="history-drawer" id="history-drawer" hidden aria-label="会話履歴">
+        <div class="drawer-header">
+          <button type="button" class="drawer-icon-btn" id="drawer-back-btn" hidden aria-label="戻る">
+            <span class="material-symbols-rounded">arrow_back</span>
+          </button>
+          <h2 class="drawer-title" id="drawer-title">会話履歴</h2>
+          <button type="button" class="drawer-icon-btn" id="drawer-close-btn" aria-label="閉じる">
+            <span class="material-symbols-rounded">close</span>
+          </button>
+        </div>
+        <div class="drawer-body" id="drawer-list-view">
+          <ul class="session-list" id="session-list"></ul>
+          <p class="drawer-empty" id="drawer-empty" hidden>まだ会話履歴がありません</p>
+        </div>
+        <div class="drawer-body" id="drawer-detail-view" hidden>
+          <ul class="detail-messages" id="detail-messages"></ul>
+        </div>
+      </aside>
     </main>
 
     <script type="module" src="./app.js"></script>
