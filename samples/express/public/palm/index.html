@@ -11,10 +11,27 @@
   </head>
   <body>
     <main class="app">
-      <!-- 3D Avatar Stage (transparent background ready for AR camera overlay) -->
-      <section class="stage" id="stage" aria-label="アバター表示エリア">
-        <div class="avatar-layer" id="avatar-layer">
-          <sv-presenter id="presenter"></sv-presenter>
+      <!-- 3D Avatar + Rear Camera AR Stage -->
+      <section class="stage" id="stage" aria-label="ARアバター表示エリア">
+        <!-- Fullscreen camera feed (stays in browser only, never uploaded) -->
+        <video
+          class="camera-video"
+          id="camera-video"
+          autoplay
+          playsinline
+          muted
+        ></video>
+
+        <!-- Avatar container: anchored to palm in AR mode, centered in fixed mode -->
+        <div class="avatar-layer is-fixed" id="avatar-layer">
+          <div class="avatar-rig" id="avatar-rig">
+            <sv-presenter id="presenter"></sv-presenter>
+          </div>
+        </div>
+
+        <!-- Subtle guide shown when AR tracking is on but no open palm is visible -->
+        <div class="palm-guide" id="palm-guide" hidden>
+          <span class="palm-guide-pill">手のひらをカメラにかざしてください</span>
         </div>
 
         <!-- Top status bar -->
@@ -23,19 +40,38 @@
             <span class="brand-dot" id="status-dot" aria-hidden="true"></span>
             <span class="brand-title">Palm Companion</span>
           </div>
-          <div class="hud-badges">
+
+          <div class="hud-controls">
+            <button
+              type="button"
+              class="hud-btn"
+              id="ar-mode-btn"
+              hidden
+              title="手のひら追従 / 固定表示を切替"
+            >
+              AR追従: ON
+            </button>
+            <button
+              type="button"
+              class="hud-btn"
+              id="camera-flip-btn"
+              hidden
+              title="背面 / 前面カメラを切替"
+            >
+              カメラ切替
+            </button>
             <span class="badge badge--emotion" id="emotion-badge" hidden></span>
             <span class="badge badge--status" id="status-badge">待機中</span>
           </div>
         </header>
 
-        <!-- Start overlay (unlocks audio + starts presenter on explicit tap) -->
+        <!-- Start overlay (unlocks audio + camera + presenter on explicit tap) -->
         <div class="start-overlay" id="start-overlay">
           <div class="start-card">
             <p class="start-eyebrow">PERXONA AR COMPANION</p>
             <h1 class="start-title">手のひらアシスタント</h1>
             <p class="start-desc">
-              手のひらサイズの小さな相棒。<br />
+              カメラに手のひらをかざすと、小さな相棒が現れます。<br />
               気軽に話しかけてみてください。
             </p>
             <p class="start-notice" id="prereq-notice" hidden></p>
@@ -43,7 +79,7 @@
               準備中…
             </button>
             <p class="start-hint" id="start-hint">
-              タップすると音声を有効にしてアバターを起動します
+              タップするとカメラと音声を有効にして起動します（映像は端末内のみで処理）
             </p>
           </div>
         </div>

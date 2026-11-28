@@ -3,14 +3,16 @@
   --bg-bottom: #1d2842;
   --surface: rgba(15, 21, 36, 0.72);
   --surface-strong: rgba(15, 21, 36, 0.88);
-  --border: rgba(255, 255, 255, 0.14);
+  --border: rgba(255, 255, 255, 0.16);
   --text: #f5f7fb;
-  --text-muted: rgba(245, 247, 251, 0.72);
+  --text-muted: rgba(245, 247, 251, 0.76);
   --accent: #7c6cff;
   --accent-strong: #6250f5;
   --danger: #ef4444;
   --ok: #34d399;
   --warn: #fbbf24;
+  --rig-width: 320px;
+  --rig-height: 480px;
 }
 
 * {
@@ -39,21 +41,73 @@ body {
   overflow: hidden;
 }
 
-/* ── Stage & Avatar ─────────────────────────────────────────────────────── */
+/* ── Stage, Camera & Avatar ─────────────────────────────────────────────── */
 
 .stage {
   position: relative;
   width: 100%;
   height: 100%;
+  overflow: hidden;
+}
+
+.camera-video {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: transparent;
+  opacity: 0;
+  transition: opacity 0.35s ease;
+}
+
+.camera-video.is-active {
+  opacity: 1;
+}
+
+.camera-video.is-mirrored {
+  transform: scaleX(-1);
 }
 
 .avatar-layer {
   position: absolute;
   inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+/* Fixed fallback / non-AR mode: centered full-viewport presenter */
+.avatar-layer.is-fixed {
   display: flex;
   align-items: center;
   justify-content: center;
-  pointer-events: none;
+}
+
+.avatar-layer.is-fixed .avatar-rig {
+  position: relative;
+  width: min(100%, 440px);
+  height: 82dvh;
+  transform: none !important;
+  opacity: 1 !important;
+}
+
+/* AR palm-tracking mode: positioned in screen pixels with smooth fade */
+.avatar-layer.is-ar .avatar-rig {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--rig-width);
+  height: var(--rig-height);
+  transform-origin: 50% 85%;
+  will-change: transform, opacity;
+  opacity: 0;
+  transition: opacity 300ms ease;
+}
+
+.avatar-layer.is-ar .avatar-rig.is-visible {
+  opacity: 1;
 }
 
 sv-presenter {
@@ -61,6 +115,34 @@ sv-presenter {
   width: 100%;
   height: 100%;
   background: transparent;
+}
+
+/* ── Palm guide ─────────────────────────────────────────────────────────── */
+
+.palm-guide {
+  position: absolute;
+  top: calc(4.25rem + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  pointer-events: none;
+}
+
+.palm-guide[hidden] {
+  display: none;
+}
+
+.palm-guide-pill {
+  display: inline-block;
+  padding: 0.45rem 0.95rem;
+  border-radius: 999px;
+  background: var(--surface-strong);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  font-size: 0.82rem;
+  color: var(--text);
+  white-space: nowrap;
 }
 
 /* ── Top HUD ────────────────────────────────────────────────────────────── */
@@ -74,23 +156,24 @@ sv-presenter {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
-  padding: calc(0.75rem + env(safe-area-inset-top)) 1rem 0.75rem;
+  gap: 0.5rem;
+  padding: calc(0.75rem + env(safe-area-inset-top)) 0.85rem 0.75rem;
   pointer-events: none;
 }
 
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.35rem 0.75rem;
+  gap: 0.45rem;
+  padding: 0.35rem 0.7rem;
   border-radius: 999px;
   background: var(--surface);
   border: 1px solid var(--border);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  font-size: 0.85rem;
+  font-size: 0.82rem;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .brand-dot {
@@ -113,20 +196,45 @@ sv-presenter {
   background: var(--danger);
 }
 
-.hud-badges {
+.hud-controls {
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  pointer-events: auto;
+}
+
+.hud-btn {
+  padding: 0.32rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--text);
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hud-btn[hidden] {
+  display: none;
+}
+
+.hud-btn.is-active {
+  border-color: rgba(52, 211, 153, 0.6);
+  color: #a7f3d0;
 }
 
 .badge {
-  padding: 0.3rem 0.65rem;
+  padding: 0.3rem 0.6rem;
   border-radius: 999px;
   background: var(--surface);
   border: 1px solid var(--border);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  font-size: 0.75rem;
+  font-size: 0.74rem;
   color: var(--text-muted);
 }
 
@@ -229,6 +337,7 @@ sv-presenter {
 .start-hint {
   margin: 0.85rem 0 0;
   font-size: 0.78rem;
+  line-height: 1.45;
   color: var(--text-muted);
 }
 
@@ -260,7 +369,7 @@ sv-presenter {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
-  max-height: 30dvh;
+  max-height: 26dvh;
   overflow-y: auto;
   pointer-events: auto;
   mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 100%);
@@ -280,7 +389,7 @@ sv-presenter {
 
 .msg--user {
   align-self: flex-end;
-  background: rgba(124, 108, 255, 0.82);
+  background: rgba(124, 108, 255, 0.84);
   color: #fff;
   border-bottom-right-radius: 4px;
 }
@@ -295,7 +404,7 @@ sv-presenter {
 
 .msg--error {
   align-self: center;
-  background: rgba(239, 68, 68, 0.2);
+  background: rgba(239, 68, 68, 0.22);
   border: 1px solid rgba(239, 68, 68, 0.45);
   color: #fecaca;
   font-size: 0.82rem;
@@ -337,7 +446,7 @@ sv-presenter {
   height: 40px;
   border: none;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.12);
   color: var(--text);
   cursor: pointer;
   flex-shrink: 0;

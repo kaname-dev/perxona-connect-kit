@@ -1,12 +1,11 @@
 /**
- * Palm Companion — AR手のひらアシスタント (Stage A)
+ * Palm Companion — AR手のひらアシスタント (Stage A + B)
  *
- * Zero-dependency ESM client built on Perxona Connect Kit:
- *   - Explicit tap-to-start to unlock audio (iOS Safari) and avoid wasting credits
- *   - Transparent background scene (`background:transparent` tag) + fullbody framing
- *   - Text + Web Speech API voice input with `setListening()`
- *   - Conversation via Connect Chatbot (`POST /api/chatbots/:id/chat`) or own LLM (`/api/chat`)
- *   - Lightweight emotion inference passed to `presenter.present(text, { emotion, intensity })`
+ * - Perxona Connect Kit (`<sv-presenter>` with built-in catalog avatar & transparent scene)
+ * - Rear camera (`getUserMedia`) fullscreen background (processed strictly in-browser)
+ * - MediaPipe Hand Landmarker (`@mediapipe/tasks-vision`) for real-time palm tracking
+ * - One Euro Filter smoothing + fade in/out when hand opens / closes or leaves frame
+ * - Instant toggle between AR palm-tracking mode and fixed overlay fallback
  */
 
 /** @typedef {import('@perxona/presenter-types').PresenterStatusEvent} PresenterStatusEvent */
@@ -16,6 +15,14 @@
 
 /** @type {HTMLElement & import('@perxona/presenter-types').IPresentationWidget} */
 const presenter = document.getElementById("presenter");
+const stage = document.getElementById("stage");
+const cameraVideo = /** @type {HTMLVideoElement} */ (
+  document.getElementById("camera-video")
+);
+const avatarLayer = document.getElementById("avatar-layer");
+const avatarRig = document.getElementById("avatar-rig");
+const palmGuide = document.getElementById("palm-guide");
+
 const startOverlay = document.getElementById("start-overlay");
 const startBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("start-btn")
@@ -26,6 +33,12 @@ const prereqNotice = document.getElementById("prereq-notice");
 const statusDot = document.getElementById("status-dot");
 const statusBadge = document.getElementById("status-badge");
 const emotionBadge = document.getElementById("emotion-badge");
+const arModeBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("ar-mode-btn")
+);
+const cameraFlipBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("camera-flip-btn")
+);
 
 const chatHud = document.getElementById("chat-hud");
 const chatLog = document.getElementById("chat-log");
@@ -49,6 +62,18 @@ const stopBtn = /** @type {HTMLButtonElement} */ (
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1"]);
 const ALLOWED_PRESENTER_HOSTS = new Set(["cdn.perxona.ai", ...LOCAL_HOSTS]);
+
+const MEDIAPIPE_VERSION = "0.10.18";
+const MEDIAPIPE_BUNDLE_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/vision_bundle.mjs`;
+const MEDIAPIPE_WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`;
+const HAND_MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+const RIG_WIDTH = 320;
+const RIG_HEIGHT = 480;
+const RIG_ANCHOR_X = RIG_WIDTH * 0.5;
+const RIG_ANCHOR_Y = RIG_HEIGHT * 0.85;
+const PALM_LOST_GRACE_MS = 220;
 
 const CREDIT_EXHAUSTED_CODE = 1003;
 const NO_SUBSCRIPTION_CODE = 14005;
@@ -74,8 +99,84 @@ let isAwaitingReply = false;
 let isSpeaking = false;
 let isListening = false;
 
+// Camera & AR tracking state
+let cameraStream = null;
+let facingMode = "environment";
+let handLandmarker = null;
+let arTrackingEnabled = false;
+let trackingRafId = null;
+let frameCounter = 0;
+let lastVideoTime = -1;
+let lastPalmSeenAt = 0;
+let palmVisible = false;
+
 /** @type {{ role: "user" | "assistant", text: string }[]} */
 const chatHistory = [];
+
+// ── One Euro Filter (jitter reduction for palm pose) ───────────────────────
+
+class LowPassFilter {
+  constructor() {
+    this.initialized = false;
+    this.hatX = 0;
+  }
+  reset() {
+    this.initialized = false;
+  }
+  filter(x, alpha) {
+    if (!this.initialized) {
+      this.initialized = true;
+      this.hatX = x;
+      return x;
+    }
+    this.hatX = alpha * x + (1 - alpha) * this.hatX;
+    return this.hatX;
+  }
+}
+
+class OneEuroFilter {
+  constructor({ minCutoff = 1.4, beta = 0.04, dCutoff = 1.0 } = {}) {
+    this.minCutoff = minCutoff;
+    this.beta = beta;
+    this.dCutoff = dCutoff;
+    this.xFilter = new LowPassFilter();
+    this.dxFilter = new LowPassFilter();
+    this.lastTime = null;
+  }
+  reset() {
+    this.xFilter.reset();
+    this.dxFilter.reset();
+    this.lastTime = null;
+  }
+  alpha(cutoff, dt) {
+    const tau = 1 / (2 * Math.PI * cutoff);
+    return 1 / (1 + tau / dt);
+  }
+  filter(x, timestampMs) {
+    if (this.lastTime === null) {
+      this.lastTime = timestampMs;
+      return this.xFilter.filter(x, 1);
+    }
+    const dt = Math.max((timestampMs - this.lastTime) / 1000, 1 / 120);
+    this.lastTime = timestampMs;
+    const dx = this.xFilter.initialized ? (x - this.xFilter.hatX) / dt : 0;
+    const edX = this.dxFilter.filter(dx, this.alpha(this.dCutoff, dt));
+    const cutoff = this.minCutoff + this.beta * Math.abs(edX);
+    return this.xFilter.filter(x, this.alpha(cutoff, dt));
+  }
+}
+
+const poseFilters = {
+  x: new OneEuroFilter({ minCutoff: 1.8, beta: 0.06 }),
+  y: new OneEuroFilter({ minCutoff: 1.8, beta: 0.06 }),
+  scale: new OneEuroFilter({ minCutoff: 1.2, beta: 0.03 }),
+  sinA: new OneEuroFilter({ minCutoff: 1.5, beta: 0.03 }),
+  cosA: new OneEuroFilter({ minCutoff: 1.5, beta: 0.03 }),
+};
+
+function resetPoseFilters() {
+  Object.values(poseFilters).forEach((f) => f.reset());
+}
 
 // ── Network helper ─────────────────────────────────────────────────────────
 
@@ -128,6 +229,261 @@ async function loadPresenterEngine(url) {
     document.head.append(script);
   });
 }
+
+// ── Camera & MediaPipe Hand Landmarker ─────────────────────────────────────
+
+async function startCamera(mode = facingMode) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error("このブラウザはカメラに対応していません");
+  }
+
+  stopCamera();
+
+  const constraints = {
+    video: {
+      facingMode: { ideal: mode },
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+    },
+    audio: false,
+  };
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+  } catch {
+    // Fallback to any available camera (e.g. laptop webcam)
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: true,
+      audio: false,
+    });
+  }
+
+  cameraStream = stream;
+  const trackSettings = stream.getVideoTracks()[0]?.getSettings?.() ?? {};
+  facingMode = trackSettings.facingMode === "user" ? "user" : mode;
+
+  cameraVideo.srcObject = stream;
+  cameraVideo.classList.toggle("is-mirrored", facingMode === "user");
+  await cameraVideo.play();
+  cameraVideo.classList.add("is-active");
+  cameraFlipBtn.hidden = false;
+}
+
+function stopCamera() {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach((t) => t.stop());
+    cameraStream = null;
+  }
+  cameraVideo.srcObject = null;
+  cameraVideo.classList.remove("is-active");
+}
+
+async function initHandLandmarker() {
+  if (handLandmarker) return handLandmarker;
+
+  const vision = await import(MEDIAPIPE_BUNDLE_URL);
+  const filesetResolver = await vision.FilesetResolver.forVisionTasks(
+    MEDIAPIPE_WASM_URL,
+  );
+
+  const baseOptions = { modelAssetPath: HAND_MODEL_URL };
+  try {
+    handLandmarker = await vision.HandLandmarker.createFromOptions(
+      filesetResolver,
+      {
+        baseOptions: { ...baseOptions, delegate: "GPU" },
+        runningMode: "VIDEO",
+        numHands: 1,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      },
+    );
+  } catch (gpuErr) {
+    console.warn("[Palm] GPU delegate unavailable, falling back to CPU:", gpuErr);
+    handLandmarker = await vision.HandLandmarker.createFromOptions(
+      filesetResolver,
+      {
+        baseOptions: { ...baseOptions, delegate: "CPU" },
+        runningMode: "VIDEO",
+        numHands: 1,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      },
+    );
+  }
+  return handLandmarker;
+}
+
+/**
+ * Map a normalized MediaPipe landmark [0..1] into screen pixel coordinates,
+ * accounting for `object-fit: cover` cropping and front-camera mirroring.
+ */
+function landmarkToScreen(lm, vw, vh, cw, ch, mirrored) {
+  const scale = Math.max(cw / vw, ch / vh);
+  const renderedW = vw * scale;
+  const renderedH = vh * scale;
+  const offsetX = (cw - renderedW) / 2;
+  const offsetY = (ch - renderedH) / 2;
+  const nx = mirrored ? 1 - lm.x : lm.x;
+  return {
+    x: nx * renderedW + offsetX,
+    y: lm.y * renderedH + offsetY,
+  };
+}
+
+/**
+ * Determine whether the hand is open (palm spread) rather than closed into a fist.
+ * Comparing fingertip distance vs knuckle distance from the wrist works reliably
+ * for both left/right hands and front/rear cameras.
+ */
+function isHandOpen(landmarks) {
+  const wrist = landmarks[0];
+  const pairs = [
+    [8, 5],   // index
+    [12, 9],  // middle
+    [16, 13], // ring
+    [20, 17], // pinky
+  ];
+  let extendedCount = 0;
+  for (const [tipIdx, mcpIdx] of pairs) {
+    const tip = landmarks[tipIdx];
+    const mcp = landmarks[mcpIdx];
+    const tipDist = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
+    const mcpDist = Math.hypot(mcp.x - wrist.x, mcp.y - wrist.y);
+    if (tipDist > mcpDist * 1.18) extendedCount++;
+  }
+  return extendedCount >= 3;
+}
+
+function setPalmVisible(visible) {
+  if (palmVisible === visible) return;
+  palmVisible = visible;
+  avatarRig.classList.toggle("is-visible", visible);
+  palmGuide.hidden = !arTrackingEnabled || visible;
+}
+
+function setArTrackingMode(enabled) {
+  arTrackingEnabled = enabled && Boolean(cameraStream && handLandmarker);
+  avatarLayer.classList.toggle("is-ar", arTrackingEnabled);
+  avatarLayer.classList.toggle("is-fixed", !arTrackingEnabled);
+
+  arModeBtn.hidden = !cameraStream || !handLandmarker;
+  arModeBtn.textContent = arTrackingEnabled ? "AR追従: ON" : "AR追従: 固定";
+  arModeBtn.classList.toggle("is-active", arTrackingEnabled);
+
+  if (arTrackingEnabled) {
+    resetPoseFilters();
+    palmVisible = false;
+    avatarRig.classList.remove("is-visible");
+    palmGuide.hidden = false;
+    startTrackingLoop();
+  } else {
+    stopTrackingLoop();
+    palmGuide.hidden = true;
+    avatarRig.style.transform = "";
+  }
+}
+
+function startTrackingLoop() {
+  if (trackingRafId !== null) return;
+  frameCounter = 0;
+  lastVideoTime = -1;
+
+  const tick = (now) => {
+    trackingRafId = requestAnimationFrame(tick);
+    if (!arTrackingEnabled || !handLandmarker || cameraVideo.readyState < 2) {
+      return;
+    }
+
+    // Run hand detection every 2nd frame (~30fps) to keep mobile smooth
+    frameCounter++;
+    if (frameCounter % 2 !== 0) return;
+
+    const videoTime = cameraVideo.currentTime;
+    if (videoTime === lastVideoTime) return;
+    lastVideoTime = videoTime;
+
+    const result = handLandmarker.detectForVideo(cameraVideo, now);
+    const landmarks = result?.landmarks?.[0];
+
+    if (landmarks && isHandOpen(landmarks)) {
+      const vw = cameraVideo.videoWidth;
+      const vh = cameraVideo.videoHeight;
+      const rect = stage.getBoundingClientRect();
+      const cw = rect.width;
+      const ch = rect.height;
+      const mirrored = facingMode === "user";
+
+      const p0 = landmarkToScreen(landmarks[0], vw, vh, cw, ch, mirrored);
+      const p5 = landmarkToScreen(landmarks[5], vw, vh, cw, ch, mirrored);
+      const p9 = landmarkToScreen(landmarks[9], vw, vh, cw, ch, mirrored);
+      const p17 = landmarkToScreen(landmarks[17], vw, vh, cw, ch, mirrored);
+
+      // Anchor feet near center of palm (centroid of 0, 5, 17 shifted slightly toward 9)
+      const cx = (p0.x + p5.x + p17.x) / 3;
+      const cy = (p0.y + p5.y + p17.y) / 3;
+      const rawFootX = cx + (p9.x - p0.x) * 0.08;
+      const rawFootY = cy + (p9.y - p0.y) * 0.08;
+
+      // Palm width (index MCP to pinky MCP, ~8cm real world) drives scale
+      const palmWidthPx = Math.hypot(p5.x - p17.x, p5.y - p17.y);
+      const rawScale = Math.min(Math.max((palmWidthPx * 2.4) / RIG_WIDTH, 0.35), 2.1);
+
+      // Orientation: wrist (0) -> middle MCP (9), upright = 0 rad
+      const rawAngle = Math.atan2(p9.y - p0.y, p9.x - p0.x) + Math.PI / 2;
+
+      if (!palmVisible) resetPoseFilters();
+
+      const x = poseFilters.x.filter(rawFootX, now);
+      const y = poseFilters.y.filter(rawFootY, now);
+      const scale = poseFilters.scale.filter(rawScale, now);
+      const sinA = poseFilters.sinA.filter(Math.sin(rawAngle), now);
+      const cosA = poseFilters.cosA.filter(Math.cos(rawAngle), now);
+      const angle = Math.atan2(sinA, cosA);
+
+      const tx = x - RIG_ANCHOR_X;
+      const ty = y - RIG_ANCHOR_Y;
+      avatarRig.style.transform =
+        `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) ` +
+        `rotate(${angle.toFixed(3)}rad) ` +
+        `scale(${scale.toFixed(3)})`;
+
+      lastPalmSeenAt = now;
+      setPalmVisible(true);
+    } else if (palmVisible && now - lastPalmSeenAt > PALM_LOST_GRACE_MS) {
+      setPalmVisible(false);
+    }
+  };
+
+  trackingRafId = requestAnimationFrame(tick);
+}
+
+function stopTrackingLoop() {
+  if (trackingRafId !== null) {
+    cancelAnimationFrame(trackingRafId);
+    trackingRafId = null;
+  }
+}
+
+arModeBtn.addEventListener("click", () => {
+  setArTrackingMode(!arTrackingEnabled);
+});
+
+cameraFlipBtn.addEventListener("click", async () => {
+  const next = facingMode === "environment" ? "user" : "environment";
+  cameraFlipBtn.disabled = true;
+  try {
+    await startCamera(next);
+    resetPoseFilters();
+  } catch (err) {
+    console.warn("[Palm] Camera flip failed:", err);
+  } finally {
+    cameraFlipBtn.disabled = false;
+  }
+});
 
 // ── UI helpers ─────────────────────────────────────────────────────────────
 
@@ -186,13 +542,6 @@ function setAwaitingReply(awaiting) {
 
 // ── Emotion heuristic ──────────────────────────────────────────────────────
 
-/**
- * Infer a Perxona EmotionCategory + intensity from reply text.
- * Valid emotions: joy, excitement, admiration, caring, gratitude, sadness,
- * disappointment, annoyance, embarrassment, curiosity, surprise, realization, confusion.
- * @param {string} text
- * @returns {{ emotion: string, intensity: "low" | "neutral" | "high" }}
- */
 function inferEmotion(text) {
   const t = text.toLowerCase();
   if (/すごい|最高|やった|わあ|わーい|amazing|awesome|woohoo|!{2,}|！{2,}/.test(t)) {
@@ -222,7 +571,7 @@ function inferEmotion(text) {
   return { emotion: "caring", intensity: "low" };
 }
 
-// ── Presenter events (must be registered BEFORE initializeWithConnectKey) ──
+// ── Presenter events (registered BEFORE initializeWithConnectKey) ──────────
 
 presenter.addEventListener(
   "PRESENTER_STATUS",
@@ -250,9 +599,13 @@ presenter.addEventListener(
       startOverlay.hidden = true;
       chatHud.hidden = false;
       setStatus("準備完了", "ready");
-      // Full-body framing so feet can stand on the palm in Stage B
       presenter.updateCameraAngle?.("fullbody");
       syncControls();
+
+      // Enable AR palm tracking if camera + hand landmarker are ready
+      if (cameraStream && handLandmarker) {
+        setArTrackingMode(true);
+      }
 
       appendMessage("assistant", GREETING);
       speak(GREETING, { emotion: "joy", intensity: "neutral" }).then(
@@ -466,7 +819,7 @@ function stopListening() {
   }
 }
 
-// ── Target resolution (transparent scene + matching Japanese voice) ────────
+// ── Target resolution (built-in catalog avatar + transparent scene + voice)
 
 async function resolvePalmTarget(cfg) {
   const base = cfg.fixedTarget ?? {};
@@ -478,13 +831,14 @@ async function resolvePalmTarget(cfg) {
     const scenes = scenesRes.items ?? [];
     const voices = voicesRes.items ?? [];
 
-    const transparentScene = scenes.find((s) =>
-      Array.isArray(s.tags) && s.tags.includes("background:transparent"),
+    const transparentScene = scenes.find(
+      (s) => Array.isArray(s.tags) && s.tags.includes("background:transparent"),
     );
 
-    // Prefer a friendly Japanese-capable female voice to match the default female avatar
     const preferredVoice =
-      voices.find((v) => /female.*cute and kind/i.test(v.name) && v.languages?.includes("ja")) ||
+      voices.find(
+        (v) => /female.*cute and kind/i.test(v.name) && v.languages?.includes("ja"),
+      ) ||
       voices.find((v) => /female.*japanese/i.test(v.name)) ||
       voices.find((v) => v.languages?.includes("ja"));
 
@@ -506,7 +860,12 @@ async function resolvePalmTarget(cfg) {
 // ── Start button handler ───────────────────────────────────────────────────
 
 startBtn.addEventListener("click", async () => {
-  if (isLaunching || !presenterEngineReady || !selectedTarget?.avatarId || !selectedTarget?.sceneId) {
+  if (
+    isLaunching ||
+    !presenterEngineReady ||
+    !selectedTarget?.avatarId ||
+    !selectedTarget?.sceneId
+  ) {
     return;
   }
   isLaunching = true;
@@ -515,10 +874,22 @@ startBtn.addEventListener("click", async () => {
   setStatus("接続中…", "busy");
 
   try {
-    // Must be called directly inside the tap gesture for iOS Safari autoplay policy
+    // Must run directly inside the tap gesture for iOS Safari autoplay policy
     await presenter.resumeAudioPlayback?.();
-    const { connect_key: connectKey } = await request("/api/connect-key");
-    await presenter.initializeWithConnectKey(connectKey, selectedTarget);
+
+    // Start camera & Hand Landmarker in parallel with connect key fetch.
+    // Camera / MediaPipe failures degrade gracefully to fixed overlay mode.
+    const [keyRes] = await Promise.all([
+      request("/api/connect-key"),
+      startCamera("environment").catch((err) => {
+        console.warn("[Palm] Camera unavailable, using fixed mode:", err);
+      }),
+      initHandLandmarker().catch((err) => {
+        console.warn("[Palm] Hand Landmarker unavailable, using fixed mode:", err);
+      }),
+    ]);
+
+    await presenter.initializeWithConnectKey(keyRes.connect_key, selectedTarget);
   } catch (err) {
     console.error("[Palm] Launch failed:", err);
     isLaunching = false;
@@ -543,7 +914,7 @@ async function bootstrap() {
 
     if (!canChat()) {
       prereqNotice.innerHTML =
-        'チャットボットが未作成です。<a href="/demos/studio/" target="_blank" rel="noopener">Studio</a> で手のひらアシスタント用のボットを作成してから再読み込みしてください（アバター表示の確認だけならこのまま開始できます）。';
+        'チャットボットが未作成です。<a href="/demos/studio/" target="_blank" rel="noopener">Studio</a> で手のひらアシスタント用のボットを作成してから再読み込みしてください（AR表示の確認だけならこのまま開始できます）。';
       prereqNotice.hidden = false;
     }
 
