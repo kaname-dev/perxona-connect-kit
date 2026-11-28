@@ -755,6 +755,7 @@ app.use(
     next(err);
   },
 );
+app.use("/api/stt", express.json({ limit: "6mb" }));
 app.use(express.json());
 
 /**
@@ -826,6 +827,7 @@ app.get(
       tts: Boolean(
         process.env.ELEVENLABS_API_KEY && process.env.ELEVENLABS_VOICE_ID,
       ),
+      stt: Boolean(process.env.ELEVENLABS_API_KEY),
       presenterUrl: PRESENTER_URL,
       fixedTarget: target,
       chatbotId,
@@ -1406,6 +1408,61 @@ app.post("/api/tts", async (req, res) => {
   } catch (err) {
     console.error(`POST /api/tts → 502: ${formatLogText(err.message)}`);
     res.status(502).json({ error: "ElevenLabs TTS upstream unreachable." });
+  }
+});
+
+// POST /api/stt
+// Request:  { audioBase64, mimeType? }
+// Returns:  { text, language_code? } transcribed by ElevenLabs Scribe (scribe_v1).
+// Auto-detects Japanese, English, and other languages on the server side.
+const STT_MAX_AUDIO_BYTES = 4 * 1024 * 1024;
+app.post("/api/stt", async (req, res) => {
+  const apiKey = process.env.ELEVENLABS_API_KEY;
+  if (!apiKey) {
+    res.status(501).json({
+      error: "ElevenLabs STT is not configured. Set ELEVENLABS_API_KEY.",
+    });
+    return;
+  }
+  const { audioBase64, mimeType } = req.body ?? {};
+  if (typeof audioBase64 !== "string" || !audioBase64) {
+    res.status(400).json({ error: "'audioBase64' is required." });
+    return;
+  }
+  const buffer = Buffer.from(audioBase64, "base64");
+  if (!buffer.length || buffer.length > STT_MAX_AUDIO_BYTES) {
+    res.status(400).json({ error: "Invalid or oversized audio payload." });
+    return;
+  }
+  const safeMime =
+    typeof mimeType === "string" && mimeType.startsWith("audio/")
+      ? mimeType.split(";")[0]
+      : "audio/webm";
+  const ext = safeMime.includes("mp4") || safeMime.includes("m4a") ? "m4a" : "webm";
+
+  try {
+    const form = new FormData();
+    form.append("model_id", "scribe_v1");
+    form.append("file", new Blob([buffer], { type: safeMime }), `speech.${ext}`);
+
+    const upstream = await fetch("https://api.elevenlabs.io/v1/speech-to-text", {
+      method: "POST",
+      headers: { "xi-api-key": apiKey },
+      body: form,
+    });
+    if (!upstream.ok) {
+      console.error(`POST /api/stt → ${upstream.status}: ElevenLabs STT failed`);
+      res.status(502).json({ error: "ElevenLabs STT request failed." });
+      return;
+    }
+    const data = await upstream.json();
+    res.json({
+      text: (data.text ?? "").trim(),
+      language_code: data.language_code ?? null,
+    });
+  } catch (err) {
+    console.error(`POST /api/stt → 502: ${formatLogText(err.message)}`);
+    res.status(502).json({ error: "ElevenLabs STT upstream unreachable." });
   }
 });
 

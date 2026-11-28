@@ -225,7 +225,7 @@ function canChat() {
 }
 
 function syncControls() {
-  const busy = isAwaitingReply || isSpeaking;
+  const busy = isAwaitingReply || isSpeaking || isTranscribing;
   chatInput.disabled = busy || !canChat();
   sendBtn.disabled = busy || !canChat();
   stopBtn.hidden = !isSpeaking;
@@ -239,13 +239,10 @@ function setSpeaking(speaking) {
   isSpeaking = speaking;
   if (!speaking) {
     clearSpeakFailsafe();
-    // Hand the audio session back to the OS so the mic can capture again
-    setAudioSessionType("auto");
+    // Brief cooldown after avatar finishes speaking so tail echo isn't captured
+    micCooldownUntil = Date.now() + 450;
   }
   syncControls();
-  if (!speaking && liveVoiceEnabled && presenterReady && !isAwaitingReply) {
-    scheduleMicResume(350);
-  }
 }
 
 // If ALL_PERFORMANCE_FINISHED never arrives, release the speaking lock anyway
@@ -744,11 +741,12 @@ function attachPresenterListeners(el) {
           setArTrackingMode(true);
         }
 
-        // Start live hands-free mic automatically if supported (no auto-speech greeting)
-        if (SpeechRecognitionCtor) {
+        // Start live hands-free call-style mic automatically (no auto-speech greeting)
+        if (micStream && appConfig?.stt) {
           liveVoiceEnabled = true;
+          micBtn.hidden = false;
+          startVadLoop();
           syncControls();
-          scheduleMicResume(400);
         }
       }
     },
@@ -774,8 +772,7 @@ attachPresenterListeners(presenter);
 
 function endSession() {
   liveVoiceEnabled = false;
-  clearMicResumeTimer();
-  pauseListening();
+  stopMicSession();
 
   stopTrackingLoop();
   stopCamera();
@@ -852,12 +849,8 @@ async function speak(text, tone = inferEmotion(text)) {
   presenter.setThinking?.(false);
   if (document.hidden) return false;
 
-  // Release mic and switch iOS audio session to "playback" (loudspeaker)
-  clearMicResumeTimer();
-  const wasListening = isListening;
-  pauseListening(true);
-  setAudioSessionType("playback");
-  if (wasListening) await wait(160);
+  // Cancel any in-flight recording while avatar speaks; keep call-style mic stream open
+  abortCurrentRecording();
   await presenter.resumeAudioPlayback?.();
 
   setSpeaking(true);
@@ -866,7 +859,6 @@ async function speak(text, tone = inferEmotion(text)) {
     if (appConfig?.tts && typeof presenter.presentWithAudio === "function") {
       try {
         const audioBuf = await fetchElevenLabsAudio(trimmed);
-        setAudioSessionType("playback");
         const result = await presenter.presentWithAudio(audioBuf, trimmed, tone);
         if (result?.success) {
           armSpeakFailsafe(trimmed);
@@ -877,7 +869,6 @@ async function speak(text, tone = inferEmotion(text)) {
       }
     }
 
-    setAudioSessionType("playback");
     const result = await presenter.present(trimmed, tone);
     if (!result?.success) {
       appendMessage(
@@ -903,11 +894,8 @@ stopBtn.addEventListener("click", interruptSpeaking);
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    clearMicResumeTimer();
-    pauseListening();
+    abortCurrentRecording();
     if (isSpeaking) interruptSpeaking();
-  } else if (liveVoiceEnabled && presenterReady && !isSpeaking && !isAwaitingReply) {
-    scheduleMicResume(300);
   }
 });
 
@@ -925,8 +913,7 @@ async function sendMessage(rawText) {
   const detected = detectLang(text);
   if (detected && detected !== speechLang) setSpeechLang(detected);
 
-  clearMicResumeTimer();
-  pauseListening();
+  abortCurrentRecording();
 
   chatInput.value = "";
   appendMessage("user", text);
@@ -974,133 +961,287 @@ chatForm.addEventListener("submit", (e) => {
   sendMessage(chatInput.value);
 });
 
-// ── Live hands-free voice input (Web Speech API) ───────────────────────────
+// ── Call-style always-on microphone + VAD + Server STT (/api/stt) ─────────
+// Keeps one getUserMedia audio stream open for the entire session (like Google
+// Meet / Zoom), avoiding iOS Safari's Web Speech API second-turn freeze.
 
-const SpeechRecognitionCtor =
-  window.SpeechRecognition || window.webkitSpeechRecognition || null;
-let recognition = null;
+const VAD_START_RMS = 0.022;
+const VAD_STOP_RMS = 0.014;
+const VAD_SILENCE_MS = 1000;
+const VAD_MIN_SPEECH_MS = 350;
+const VAD_MAX_RECORD_MS = 12000;
 
-function clearMicResumeTimer() {
-  if (resumeMicTimer) {
-    clearTimeout(resumeMicTimer);
-    resumeMicTimer = null;
+let micStream = null;
+let vadAudioCtx = null;
+let vadAnalyser = null;
+let vadBuffer = null;
+let vadTimer = null;
+let mediaRecorder = null;
+let recordedChunks = [];
+let recordStartedAt = 0;
+let lastSpeechAt = 0;
+let discardNextRecording = false;
+let isTranscribing = false;
+let micCooldownUntil = 0;
+
+function pickRecorderMimeType() {
+  if (typeof MediaRecorder === "undefined") return "";
+  const candidates = [
+    "audio/mp4",
+    "audio/webm;codecs=opus",
+    "audio/webm",
+  ];
+  return candidates.find((t) => MediaRecorder.isTypeSupported?.(t)) ?? "";
+}
+
+async function startMicSession() {
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    throw new Error("このブラウザは音声録音に対応していません");
+  }
+  stopMicSession();
+
+  setAudioSessionType("play-and-record");
+  micStream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+    video: false,
+  });
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  vadAudioCtx = new AudioCtx();
+  if (vadAudioCtx.state === "suspended") {
+    await vadAudioCtx.resume().catch(() => {});
+  }
+  const source = vadAudioCtx.createMediaStreamSource(micStream);
+  vadAnalyser = vadAudioCtx.createAnalyser();
+  vadAnalyser.fftSize = 1024;
+  source.connect(vadAnalyser);
+  vadBuffer = new Float32Array(vadAnalyser.fftSize);
+  micBtn.hidden = false;
+}
+
+function stopMicSession() {
+  stopVadLoop();
+  abortCurrentRecording();
+  if (vadAudioCtx) {
+    vadAudioCtx.close().catch(() => {});
+    vadAudioCtx = null;
+  }
+  vadAnalyser = null;
+  vadBuffer = null;
+  if (micStream) {
+    micStream.getTracks().forEach((t) => t.stop());
+    micStream = null;
+  }
+  isListening = false;
+  isTranscribing = false;
+  setAudioSessionType("auto");
+  syncControls();
+}
+
+function startVadLoop() {
+  if (vadTimer || !vadAnalyser || !vadBuffer) return;
+  vadTimer = setInterval(() => {
+    if (
+      !liveVoiceEnabled ||
+      !presenterReady ||
+      !micStream ||
+      !vadAnalyser ||
+      document.hidden ||
+      isSpeaking ||
+      isAwaitingReply ||
+      isTranscribing
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    if (now < micCooldownUntil) return;
+
+    vadAnalyser.getFloatTimeDomainData(vadBuffer);
+    let sumSq = 0;
+    for (let i = 0; i < vadBuffer.length; i++) {
+      sumSq += vadBuffer[i] * vadBuffer[i];
+    }
+    const rms = Math.sqrt(sumSq / vadBuffer.length);
+
+    if (!isListening) {
+      if (rms >= VAD_START_RMS) {
+        beginRecording(now);
+      }
+    } else {
+      if (rms >= VAD_STOP_RMS) {
+        lastSpeechAt = now;
+      }
+      const silenceElapsed = now - lastSpeechAt;
+      const recordElapsed = now - recordStartedAt;
+      if (silenceElapsed >= VAD_SILENCE_MS || recordElapsed >= VAD_MAX_RECORD_MS) {
+        finishRecording();
+      }
+    }
+  }, 50);
+}
+
+function stopVadLoop() {
+  if (vadTimer) {
+    clearInterval(vadTimer);
+    vadTimer = null;
   }
 }
 
-function scheduleMicResume(delayMs = 300) {
-  clearMicResumeTimer();
-  if (!liveVoiceEnabled || !recognition || !presenterReady || isSpeaking || isAwaitingReply || document.hidden) {
+function beginRecording(now) {
+  if (!micStream || isListening) return;
+  const mimeType = pickRecorderMimeType();
+  try {
+    mediaRecorder = mimeType
+      ? new MediaRecorder(micStream, { mimeType })
+      : new MediaRecorder(micStream);
+  } catch (err) {
+    console.warn("[Palm] MediaRecorder init failed:", err);
     return;
   }
-  resumeMicTimer = setTimeout(() => {
-    resumeMicTimer = null;
-    startListening();
-  }, delayMs);
+
+  recordedChunks = [];
+  discardNextRecording = false;
+  recordStartedAt = now;
+  lastSpeechAt = now;
+  isListening = true;
+  presenter.setListening?.(true);
+  syncControls();
+
+  mediaRecorder.addEventListener("dataavailable", (e) => {
+    if (e.data && e.data.size > 0) recordedChunks.push(e.data);
+  });
+
+  mediaRecorder.addEventListener("stop", async () => {
+    const durationMs = Date.now() - recordStartedAt;
+    const shouldDiscard = discardNextRecording;
+    const chunks = recordedChunks;
+    const usedMime = mediaRecorder?.mimeType || mimeType || "audio/webm";
+    mediaRecorder = null;
+    recordedChunks = [];
+    isListening = false;
+    presenter.setListening?.(false);
+    syncControls();
+
+    if (shouldDiscard || durationMs < VAD_MIN_SPEECH_MS || chunks.length === 0) {
+      return;
+    }
+
+    const blob = new Blob(chunks, { type: usedMime });
+    if (blob.size < 1000) return;
+
+    await transcribeAndSend(blob, usedMime);
+  });
+
+  try {
+    mediaRecorder.start();
+  } catch (err) {
+    console.warn("[Palm] mediaRecorder.start failed:", err);
+    mediaRecorder = null;
+    isListening = false;
+    presenter.setListening?.(false);
+    syncControls();
+  }
 }
 
-function startListening() {
-  if (!recognition || isListening || isSpeaking || isAwaitingReply || !presenterReady) {
-    return;
-  }
-  // Use the language currently selected (auto-detected or set by the JA/EN button)
-  recognition.lang = speechLang;
-  try {
-    recognition.start();
-  } catch {
-    // Already started or requires user tap on strict iOS policy
+function finishRecording() {
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    try {
+      mediaRecorder.stop();
+    } catch {}
   }
 }
 
-function pauseListening() {
-  if (!recognition || !isListening) return;
-  try {
-    recognition.stop();
-  } catch {}
+function abortCurrentRecording() {
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    discardNextRecording = true;
+    try {
+      mediaRecorder.stop();
+    } catch {}
+  }
   isListening = false;
   presenter.setListening?.(false);
   syncControls();
 }
 
-if (SpeechRecognitionCtor) {
-  micBtn.hidden = false;
-  recognition = new SpeechRecognitionCtor();
-  recognition.lang = speechLang;
-  recognition.interimResults = true;
-  recognition.continuous = false;
-
-  recognition.addEventListener("start", () => {
-    isListening = true;
-    presenter.setListening?.(true);
-    syncControls();
-  });
-
-  recognition.addEventListener("result", (event) => {
-    let transcript = "";
-    let isFinal = false;
-    for (let i = event.resultIndex; i < event.results.length; i++) {
-      transcript += event.results[i][0].transcript;
-      if (event.results[i].isFinal) isFinal = true;
-    }
-    chatInput.value = transcript;
-    if (isFinal && transcript.trim()) {
-      pauseListening();
-      sendMessage(transcript);
-    }
-  });
-
-  recognition.addEventListener("error", (event) => {
-    isListening = false;
-    presenter.setListening?.(false);
-    syncControls();
-    if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-      liveVoiceEnabled = false;
-      syncControls();
-      return;
-    }
-    // Transient errors (no-speech, aborted) -> keep live mode listening
-    if (liveVoiceEnabled && !isSpeaking && !isAwaitingReply) {
-      scheduleMicResume(500);
-    }
-  });
-
-  recognition.addEventListener("end", () => {
-    isListening = false;
-    presenter.setListening?.(false);
-    syncControls();
-    if (liveVoiceEnabled && !isSpeaking && !isAwaitingReply) {
-      scheduleMicResume(350);
-    }
-  });
-
-  micBtn.addEventListener("click", () => {
-    liveVoiceEnabled = !liveVoiceEnabled;
-    if (liveVoiceEnabled) {
-      if (!isSpeaking && !isAwaitingReply) {
-        startListening();
-      }
-      showToast("ライブ会話 ON");
-    } else {
-      clearMicResumeTimer();
-      pauseListening();
-      showToast("ライブ会話 OFF");
-    }
-    syncControls();
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = /** @type {string} */ (reader.result);
+      resolve(res.split(",")[1] ?? "");
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
   });
 }
 
+async function transcribeAndSend(blob, mimeType) {
+  if (isTranscribing || isAwaitingReply || isSpeaking) return;
+  isTranscribing = true;
+  syncControls();
+
+  try {
+    const audioBase64 = await blobToBase64(blob);
+    const { text } = await request("/api/stt", { audioBase64, mimeType });
+    const cleaned = (text ?? "").trim();
+    // Ignore tiny punctuation-only or noise-tag artifacts from STT
+    if (!cleaned || /^[\s.,。、!?！？()（）\[\]【】]+$/.test(cleaned)) {
+      return;
+    }
+    await sendMessage(cleaned);
+  } catch (err) {
+    console.warn("[Palm] Server STT failed:", err);
+    showToast("音声認識に失敗しました", 2000);
+  } finally {
+    isTranscribing = false;
+    syncControls();
+  }
+}
+
+micBtn.addEventListener("click", async () => {
+  // If currently recording speech, tapping mic finishes and sends immediately
+  if (isListening) {
+    finishRecording();
+    return;
+  }
+
+  liveVoiceEnabled = !liveVoiceEnabled;
+  if (liveVoiceEnabled) {
+    if (!micStream) {
+      try {
+        await startMicSession();
+      } catch (err) {
+        liveVoiceEnabled = false;
+        showToast("マイクを許可してください", 2200);
+        syncControls();
+        return;
+      }
+    }
+    if (vadAudioCtx?.state === "suspended") {
+      await vadAudioCtx.resume().catch(() => {});
+    }
+    startVadLoop();
+    showToast("ライブ会話 ON");
+  } else {
+    abortCurrentRecording();
+    showToast("ライブ会話 OFF");
+  }
+  syncControls();
+});
+
 // ── Language (JA / EN) ─────────────────────────────────────────────────────
 
-/**
- * Rough language check for the user's own text: any kana/kanji means Japanese,
- * plain Latin letters mean English. Returns null when undecidable (digits, emoji).
- */
 function detectLang(text) {
   if (/[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]/.test(text)) return "ja-JP";
   if (/[A-Za-z]/.test(text)) return "en-US";
   return null;
 }
 
-/** Single place that changes the recognition language and its visible labels. */
 function setSpeechLang(lang) {
   speechLang = lang;
   const isEn = lang === "en-US";
@@ -1112,11 +1253,6 @@ langBtn.addEventListener("click", () => {
   setSpeechLang(speechLang === "ja-JP" ? "en-US" : "ja-JP");
   const isEn = speechLang === "en-US";
   showToast(isEn ? "English" : "日本語");
-
-  if (SpeechRecognitionCtor && isListening) {
-    pauseListening();
-    scheduleMicResume(200);
-  }
 });
 
 // ── Target resolution ──────────────────────────────────────────────────────
@@ -1182,6 +1318,11 @@ startBtn.addEventListener("click", async () => {
       initHandLandmarker().catch((err) => {
         console.warn("[Palm] Hand Landmarker unavailable, using fixed mode:", err);
       }),
+      appConfig?.stt
+        ? startMicSession().catch((err) => {
+            console.warn("[Palm] Mic unavailable, text-only mode:", err);
+          })
+        : Promise.resolve(),
     ]);
 
     await presenter.initializeWithConnectKey(keyRes.connect_key, selectedTarget);
