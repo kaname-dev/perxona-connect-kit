@@ -745,7 +745,7 @@ function attachPresenterListeners(el) {
         }
 
         // Start live hands-free mic automatically if supported (no auto-speech greeting)
-        if (recognition) {
+        if (SpeechRecognitionCtor) {
           liveVoiceEnabled = true;
           syncControls();
           scheduleMicResume(400);
@@ -973,7 +973,12 @@ chatForm.addEventListener("submit", (e) => {
 
 const SpeechRecognitionCtor =
   window.SpeechRecognition || window.webkitSpeechRecognition || null;
+
+// The recognition session currently in use. A brand-new instance is created for
+// every listening turn: reusing one instance after stop()/end on iOS Safari often
+// leaves it silently dead after the first turn (the "only the first input works" bug).
 let recognition = null;
+let lastStartAt = 0;
 
 function clearMicResumeTimer() {
   if (resumeMicTimer) {
@@ -984,7 +989,7 @@ function clearMicResumeTimer() {
 
 function scheduleMicResume(delayMs = 300) {
   clearMicResumeTimer();
-  if (!liveVoiceEnabled || !recognition || !presenterReady || isSpeaking || isAwaitingReply || document.hidden) {
+  if (!liveVoiceEnabled || !SpeechRecognitionCtor || !presenterReady || isSpeaking || isAwaitingReply || document.hidden) {
     return;
   }
   resumeMicTimer = setTimeout(() => {
@@ -994,78 +999,43 @@ function scheduleMicResume(delayMs = 300) {
 }
 
 function startListening() {
-  if (!recognition || isListening || isSpeaking || isAwaitingReply || !presenterReady) {
+  if (!SpeechRecognitionCtor || isListening || isSpeaking || isAwaitingReply || !presenterReady) {
     return;
   }
-  try {
-    recognition.lang = speechLang;
-    recognition.start();
-  } catch {
-    // Already started (InvalidStateError) — the watchdog retries later
-  }
-}
-
-// Safety net: whenever live mode is ON and nothing is busy, make sure the mic is
-// listening. Covers any missed event (end/error/ALL_PERFORMANCE_FINISHED) so the
-// mic never stays off by accident.
-setInterval(() => {
-  if (
-    liveVoiceEnabled &&
-    presenterReady &&
-    !isListening &&
-    !isSpeaking &&
-    !isAwaitingReply &&
-    !resumeMicTimer &&
-    !document.hidden
-  ) {
-    startListening();
-  }
-}, 1500);
-
-function pauseListening(immediate = false) {
-  if (!recognition || !isListening) return;
-  try {
-    if (immediate) {
-      recognition.abort();
-    } else {
-      recognition.stop();
-    }
-  } catch {}
-  isListening = false;
-  presenter.setListening?.(false);
-  syncControls();
-}
-
-langBtn.addEventListener("click", () => {
-  speechLang = speechLang === "ja-JP" ? "en-US" : "ja-JP";
-  const isEn = speechLang === "en-US";
-  langBtn.textContent = isEn ? "EN" : "JA";
-  chatInput.placeholder = isEn ? "Speak or type…" : "話しかけるか入力…";
-  showToast(isEn ? "English" : "日本語");
-
   if (recognition) {
-    recognition.lang = speechLang;
-    if (isListening) {
-      pauseListening(true);
-      scheduleMicResume(200);
-    }
+    // Retire the previous session; its late events are ignored by the identity check
+    const old = recognition;
+    recognition = null;
+    try {
+      old.abort();
+    } catch {}
   }
-});
+  const rec = createRecognition();
+  recognition = rec;
+  lastStartAt = Date.now();
+  try {
+    rec.start();
+  } catch {
+    if (recognition === rec) recognition = null;
+    scheduleMicResume(800);
+  }
+}
 
-if (SpeechRecognitionCtor) {
-  micBtn.hidden = false;
-  recognition = new SpeechRecognitionCtor();
-  recognition.lang = "ja-JP";
-  recognition.interimResults = true;
-  recognition.continuous = false;
+function createRecognition() {
+  const rec = new SpeechRecognitionCtor();
+  rec.lang = speechLang;
+  rec.interimResults = true;
+  rec.continuous = false;
 
-  recognition.addEventListener("start", () => {
+  rec.addEventListener("start", () => {
+    if (rec !== recognition) return;
     isListening = true;
     presenter.setListening?.(true);
     syncControls();
   });
 
-  recognition.addEventListener("result", (event) => {
+  rec.addEventListener("result", (event) => {
+    if (rec !== recognition) return;
     let transcript = "";
     let isFinal = false;
     for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -1079,7 +1049,8 @@ if (SpeechRecognitionCtor) {
     }
   });
 
-  recognition.addEventListener("error", (event) => {
+  rec.addEventListener("error", (event) => {
+    if (rec !== recognition) return;
     isListening = false;
     presenter.setListening?.(false);
     syncControls();
@@ -1093,13 +1064,14 @@ if (SpeechRecognitionCtor) {
     if (event.error !== "aborted" && event.error !== "no-speech") {
       showToast(`マイク: ${event.error}`, 2000);
     }
-    // Transient errors (no-speech, network, audio-capture) -> keep live mode listening
     if (liveVoiceEnabled && !isSpeaking && !isAwaitingReply) {
       scheduleMicResume(800);
     }
   });
 
-  recognition.addEventListener("end", () => {
+  rec.addEventListener("end", () => {
+    if (rec !== recognition) return;
+    recognition = null;
     isListening = false;
     presenter.setListening?.(false);
     syncControls();
@@ -1107,6 +1079,60 @@ if (SpeechRecognitionCtor) {
       scheduleMicResume(350);
     }
   });
+
+  return rec;
+}
+
+// Safety net: whenever live mode is ON and nothing is busy, make sure the mic is
+// listening. Covers any missed event (end/error/ALL_PERFORMANCE_FINISHED) so the
+// mic never stays off by accident.
+setInterval(() => {
+  if (
+    liveVoiceEnabled &&
+    presenterReady &&
+    !isListening &&
+    !isSpeaking &&
+    !isAwaitingReply &&
+    !resumeMicTimer &&
+    !document.hidden &&
+    (!recognition || Date.now() - lastStartAt > 6000)
+  ) {
+    startListening();
+  }
+}, 1500);
+
+function pauseListening(immediate = false) {
+  // Stop whatever session exists, even one that has not fired "start" yet, so the
+  // mic can never keep listening to the avatar's own voice.
+  if (recognition) {
+    try {
+      if (immediate) {
+        recognition.abort();
+      } else {
+        recognition.stop();
+      }
+    } catch {}
+  }
+  isListening = false;
+  presenter.setListening?.(false);
+  syncControls();
+}
+
+langBtn.addEventListener("click", () => {
+  speechLang = speechLang === "ja-JP" ? "en-US" : "ja-JP";
+  const isEn = speechLang === "en-US";
+  langBtn.textContent = isEn ? "EN" : "JA";
+  chatInput.placeholder = isEn ? "Speak or type…" : "話しかけるか入力…";
+  showToast(isEn ? "English" : "日本語");
+
+  if (SpeechRecognitionCtor && isListening) {
+    pauseListening(true);
+    scheduleMicResume(200);
+  }
+});
+
+if (SpeechRecognitionCtor) {
+  micBtn.hidden = false;
 
   micBtn.addEventListener("click", () => {
     liveVoiceEnabled = !liveVoiceEnabled;
@@ -1117,7 +1143,7 @@ if (SpeechRecognitionCtor) {
       showToast("ライブ会話 ON");
     } else {
       clearMicResumeTimer();
-      pauseListening();
+      pauseListening(true);
       showToast("ライブ会話 OFF");
     }
     syncControls();
