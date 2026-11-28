@@ -33,6 +33,15 @@ const placeBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("place-btn")
 );
 const placeIcon = document.getElementById("place-icon");
+const newChatBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("new-chat-btn")
+);
+const tutorialOverlay = document.getElementById("tutorial-overlay");
+const tutorialTitle = document.getElementById("tutorial-title");
+const tutorialSteps = document.getElementById("tutorial-steps");
+const tutorialCloseBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("tutorial-close-btn")
+);
 const calibrateBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("calibrate-btn")
 );
@@ -851,6 +860,7 @@ function attachPresenterListeners(el) {
         topLeftActions.hidden = false;
         topActions.hidden = false;
         startNewHistorySession();
+        maybeShowTutorial();
         chatHud.hidden = false;
         presenter.updateCameraAngle?.("fullbody");
         applyDefault3DOrbit();
@@ -1481,18 +1491,32 @@ async function bootstrap() {
   }
 }
 
-// ── Surface Placement Mode (Desk / Table) ──────────────────────────────────
+// ── Surface Placement Mode (Desk / Table, Hold-to-Move + Depth) ────────────
 
 let placementMode = "palm"; // "palm" | "surface"
-let surfacePos = { x: 0.5, y: 0.62 };
-let isDraggingSurface = false;
+let surfacePos = { x: 0.5, y: 0.56 };
+let surfaceUserScale = 1.0;
+let isHoldingAvatar = false;
+let holdTimer = null;
+let holdPointerId = null;
+const activePointers = new Map();
+let pinchStartDist = 0;
+let pinchStartScale = 1.0;
+
+function computeDepthScale() {
+  // Higher on screen = farther away (smaller); lower = closer (larger)
+  const t = clamp((surfacePos.y - 0.22) / (0.86 - 0.22), 0, 1);
+  const perspective = 0.52 + t * 0.78;
+  return clamp(perspective * surfaceUserScale, 0.35, 1.85);
+}
 
 function renderSurfaceAvatar() {
   const rect = stage.getBoundingClientRect();
   const x = rect.width * surfacePos.x;
   const y = rect.height * surfacePos.y;
-  avatarRig.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scale(1)`;
-  palmShadow.style.transform = `translateX(-50%) scale(1.05, 0.85)`;
+  const scale = computeDepthScale();
+  avatarRig.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`;
+  palmShadow.style.transform = `translateX(-50%) scale(${(scale * 1.05).toFixed(3)}, ${(scale * 0.85).toFixed(3)})`;
   avatarRig.classList.add("is-visible");
   palmGuide.hidden = true;
 }
@@ -1504,6 +1528,8 @@ function setPlacementMode(mode, silent = false) {
   placeIcon.textContent = isSurface ? "back_hand" : "push_pin";
 
   if (isSurface) {
+    surfacePos = { x: 0.5, y: 0.56 };
+    surfaceUserScale = 1.0;
     avatarLayer.classList.add("is-ar");
     avatarLayer.classList.remove("is-fixed");
     applyDefault3DOrbit();
@@ -1511,13 +1537,13 @@ function setPlacementMode(mode, silent = false) {
     if (!silent) {
       showToast(
         isJaUi
-          ? "机の上モード：画面タップ・ドラッグで位置調整"
-          : "Desk mode: tap or drag to place anywhere",
+          ? "固定モード：アバターを長押しで移動（上下で奥行き変化）"
+          : "Fixed mode: hold avatar to move (up/down adjusts depth)",
       );
     }
   } else if (arTrackingEnabled) {
     palmVisible = false;
-    avatarRig.classList.remove("is-visible");
+    avatarRig.classList.remove("is-visible", "is-holding");
     palmGuide.hidden = false;
     resetPoseFilters();
     if (!silent) {
@@ -1534,28 +1560,136 @@ function updateSurfaceFromPointer(ev) {
   if (placementMode !== "surface") return;
   const rect = stage.getBoundingClientRect();
   surfacePos.x = clamp((ev.clientX - rect.left) / rect.width, 0.12, 0.88);
-  surfacePos.y = clamp((ev.clientY - rect.top) / rect.height, 0.25, 0.88);
+  surfacePos.y = clamp((ev.clientY - rect.top) / rect.height, 0.22, 0.86);
   renderSurfaceAvatar();
+}
+
+function isNearAvatar(ev) {
+  const rect = stage.getBoundingClientRect();
+  const ax = rect.left + rect.width * surfacePos.x;
+  const ay = rect.top + rect.height * surfacePos.y;
+  const dx = ev.clientX - ax;
+  const dy = ev.clientY - (ay - 90); // avatar stands above anchor
+  return Math.hypot(dx, dy) < 150;
 }
 
 stage.addEventListener("pointerdown", (ev) => {
   if (placementMode !== "surface") return;
-  if (ev.target.closest("button, input, form, .history-drawer")) return;
-  isDraggingSurface = true;
-  updateSurfaceFromPointer(ev);
+  if (ev.target.closest("button, input, form, .history-drawer, .tutorial-overlay")) return;
+  activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+  if (activePointers.size === 2) {
+    // Two-finger pinch for fine depth/size adjustment
+    clearTimeout(holdTimer);
+    isHoldingAvatar = false;
+    avatarRig.classList.remove("is-holding");
+    const pts = Array.from(activePointers.values());
+    pinchStartDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    pinchStartScale = surfaceUserScale;
+    return;
+  }
+
+  if (isNearAvatar(ev)) {
+    holdPointerId = ev.pointerId;
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => {
+      isHoldingAvatar = true;
+      avatarRig.classList.add("is-holding");
+    }, 160);
+  }
 });
 
 stage.addEventListener("pointermove", (ev) => {
-  if (!isDraggingSurface || placementMode !== "surface") return;
-  updateSurfaceFromPointer(ev);
+  if (placementMode !== "surface") return;
+  if (activePointers.has(ev.pointerId)) {
+    activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  }
+  if (activePointers.size === 2 && pinchStartDist > 0) {
+    const pts = Array.from(activePointers.values());
+    const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    surfaceUserScale = clamp(pinchStartScale * (dist / pinchStartDist), 0.5, 2.0);
+    renderSurfaceAvatar();
+    return;
+  }
+  if (isHoldingAvatar && ev.pointerId === holdPointerId) {
+    updateSurfaceFromPointer(ev);
+  }
 });
 
-window.addEventListener("pointerup", () => {
-  isDraggingSurface = false;
-});
+function releasePointer(ev) {
+  activePointers.delete(ev.pointerId);
+  if (ev.pointerId === holdPointerId) {
+    clearTimeout(holdTimer);
+    isHoldingAvatar = false;
+    holdPointerId = null;
+    avatarRig.classList.remove("is-holding");
+  }
+  if (activePointers.size < 2) {
+    pinchStartDist = 0;
+  }
+}
+
+window.addEventListener("pointerup", releasePointer);
+window.addEventListener("pointercancel", releasePointer);
 
 window.addEventListener("resize", () => {
   if (placementMode === "surface") renderSurfaceAvatar();
+});
+
+// ── New Chat Session (+) Button ────────────────────────────────────────────
+
+newChatBtn.addEventListener("click", () => {
+  chatLog.innerHTML = "";
+  startNewHistorySession();
+  showToast(isJaUi ? "新しい会話を開始しました" : "Started a new chat");
+});
+
+// ── First-visit Tutorial ───────────────────────────────────────────────────
+
+const TUTORIAL_KEY = "palm_tutorial_seen_v1";
+
+function maybeShowTutorial() {
+  try {
+    if (localStorage.getItem(TUTORIAL_KEY)) return;
+  } catch {
+    return;
+  }
+  tutorialTitle.textContent = isJaUi ? "かんたん操作ガイド" : "Quick Guide";
+  tutorialCloseBtn.textContent = isJaUi ? "はじめる" : "Got it";
+  const items = isJaUi
+    ? [
+        ["back_hand", "手のひらをカメラに向けるとアバターが現れ、手を握ると消えます。"],
+        ["push_pin", "右上のピンで机の上などに固定。アバターを長押しドラッグで位置・奥行きを調整できます。"],
+        ["mic", "そのまま話しかけるだけ！日本語・英語を自動で認識します。"],
+        ["menu", "左上のメニューから過去の会話履歴をいつでも見返せます。"],
+      ]
+    : [
+        ["back_hand", "Hold up your palm to summon your companion; close your hand to hide it."],
+        ["push_pin", "Tap the pin icon to place on a desk. Hold & drag the avatar to move and adjust depth."],
+        ["mic", "Just speak naturally — your spoken language is detected automatically."],
+        ["menu", "Open the top-left menu anytime to review past chat transcripts."],
+      ];
+  tutorialSteps.innerHTML = "";
+  for (const [icon, text] of items) {
+    const li = document.createElement("li");
+    const sp = document.createElement("span");
+    sp.className = "material-symbols-rounded";
+    sp.textContent = icon;
+    const tx = document.createElement("span");
+    tx.textContent = text;
+    li.append(sp, tx);
+    tutorialSteps.append(li);
+  }
+  tutorialOverlay.hidden = false;
+}
+
+tutorialCloseBtn.addEventListener("click", () => {
+  tutorialOverlay.hidden = true;
+  try {
+    localStorage.setItem(TUTORIAL_KEY, "1");
+  } catch {
+    // ignore
+  }
 });
 
 // ── ChatGPT-style Conversation History Drawer ──────────────────────────────

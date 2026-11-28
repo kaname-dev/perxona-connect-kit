@@ -92,6 +92,15 @@
           >
             <span class="material-symbols-rounded">power_settings_new</span>
           </button>
+          <button
+            type="button"
+            class="circle-btn"
+            id="new-chat-btn"
+            aria-label="新しい会話"
+            title="新しいセッションを開始"
+          >
+            <span class="material-symbols-rounded">add</span>
+          </button>
         </div>
 
         <!-- Start overlay -->
@@ -166,6 +175,17 @@
           </button>
         </form>
       </section>
+      <!-- First-visit quick tutorial overlay -->
+      <div class="tutorial-overlay" id="tutorial-overlay" hidden>
+        <div class="tutorial-card">
+          <h2 class="tutorial-title" id="tutorial-title">使い方</h2>
+          <ul class="tutorial-steps" id="tutorial-steps"></ul>
+          <button type="button" class="start-btn" id="tutorial-close-btn">
+            OK
+          </button>
+        </div>
+      </div>
+
       <!-- ChatGPT-style History Drawer -->
       <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
       <aside class="history-drawer" id="history-drawer" hidden aria-label="会話履歴">
