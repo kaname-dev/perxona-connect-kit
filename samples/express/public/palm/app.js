@@ -176,6 +176,52 @@ if (startHintEl) startHintEl.textContent = UI.hint;
 if (guideLabelEl) guideLabelEl.textContent = UI.guide;
 chatInput.placeholder = UI.placeholder;
 
+// Static markup strings (index.html is authored in Japanese; swap for English devices)
+if (!isJaUi) {
+  const staticEn = [
+    ["#stage", "aria-label", "AR avatar display area"],
+    [".palm-guide-pill", "text", UI.guide],
+    ["#menu-btn", "aria-label", "Chat history"],
+    ["#menu-btn", "title", "Chat history"],
+    ["#place-btn", "aria-label", "Fix avatar in space"],
+    ["#place-btn", "title", "Fix in space / follow palm"],
+    ["#calibrate-btn", "aria-label", "Calibrate tilt"],
+    ["#calibrate-btn", "title", "Reset to current hand angle"],
+    ["#camera-flip-btn", "aria-label", "Switch camera"],
+    ["#camera-flip-btn", "title", "Switch camera"],
+    ["#end-session-btn", "aria-label", "End session"],
+    ["#end-session-btn", "title", "End session"],
+    ["#new-chat-btn", "aria-label", "New chat"],
+    ["#new-chat-btn", "title", "Start a new session"],
+    [".start-title", "text", UI.title],
+    [".start-desc", "text", UI.desc],
+    ["#start-btn", "text", "Preparing…"],
+    ["#start-hint", "text", UI.hint],
+    ["#chat-hud", "aria-label", "Conversation panel"],
+    ["#voice-pill-label", "text", UI.listening],
+    ["#mic-btn", "aria-label", "Toggle live voice chat"],
+    ["#mic-btn", "title", "Live voice chat ON/OFF"],
+    ["#chat-input", "placeholder", UI.placeholder],
+    ["#stop-btn", "aria-label", "Stop speaking"],
+    ["#stop-btn", "title", "Stop speaking"],
+    ["#send-btn", "aria-label", "Send"],
+    ["#send-btn", "title", "Send"],
+    ["#tutorial-title", "text", "Quick Guide"],
+    ["#tutorial-close-btn", "text", "Got it"],
+    ["#drawer-back-btn", "aria-label", "Back"],
+    ["#drawer-title", "text", "Chat History"],
+    ["#drawer-close-btn", "aria-label", "Close"],
+    ["#drawer-empty", "text", "No conversations yet"],
+    ["#history-drawer", "aria-label", "Chat history"],
+  ];
+  for (const [selector, prop, value] of staticEn) {
+    const el = document.querySelector(selector);
+    if (!el) continue;
+    if (prop === "text") el.textContent = value;
+    else el.setAttribute(prop, value);
+  }
+}
+
 let speechLang = isJaUi ? "ja-JP" : "en-US"; // auto-follows spoken language
 
 // Camera, AR & calibration state
@@ -424,7 +470,11 @@ async function loadPresenterEngine(url) {
 
 async function startCamera(mode = facingMode) {
   if (!navigator.mediaDevices?.getUserMedia) {
-    throw new Error("このブラウザはカメラに対応していません");
+    throw new Error(
+      isJaUi
+        ? "このブラウザはカメラに対応していません"
+        : "This browser doesn't support camera access",
+    );
   }
 
   stopCamera();
@@ -673,7 +723,7 @@ function calibrateNow() {
   poseFilters.pitch.reset();
   poseFilters.roll.reset();
   applyDefault3DOrbit();
-  showToast("傾きをリセットしました");
+  showToast(isJaUi ? "傾きをリセットしました" : "Orientation reset");
 }
 
 calibrateBtn.addEventListener("click", calibrateNow);
@@ -861,8 +911,10 @@ function attachPresenterListeners(el) {
         startBtn.disabled = false;
         startBtn.textContent = isJaUi ? "もう一度試す" : "Try Again";
         startHint.textContent = message
-          ? `エラー: ${message}`
-          : "起動に失敗しました。もう一度タップしてください。";
+          ? `${isJaUi ? "エラー" : "Error"}: ${message}`
+          : isJaUi
+            ? "起動に失敗しました。もう一度タップしてください。"
+            : "Failed to start. Tap again to retry.";
         return;
       }
       if (status === "Ready") {
@@ -903,7 +955,9 @@ function attachPresenterListeners(el) {
     startOverlay.hidden = false;
     startBtn.disabled = false;
     startBtn.textContent = UI.readyBtn;
-    startHint.textContent = "APIキーが拒否されました。設定を確認してください。";
+    startHint.textContent = isJaUi
+      ? "APIキーが拒否されました。設定を確認してください。"
+      : "API key was rejected. Please check the configuration.";
   });
 }
 
@@ -956,7 +1010,7 @@ function endSession() {
   startOverlay.hidden = false;
   startBtn.disabled = false;
   startBtn.textContent = isJaUi ? "もう一度開始" : "Start Again";
-  startHint.textContent = "セッションを停止しました";
+  startHint.textContent = isJaUi ? "セッションを停止しました" : "Session stopped";
 }
 
 endSessionBtn.addEventListener("click", endSession);
@@ -1017,7 +1071,7 @@ async function speak(text, tone = inferEmotion(text)) {
     if (!result?.success) {
       appendMessage(
         "error",
-        `音声再生に失敗しました (${result?.code ?? "unknown"})`,
+        `${isJaUi ? "音声再生に失敗しました" : "Audio playback failed"} (${result?.code ?? "unknown"})`,
       );
       return false;
     }
@@ -1091,8 +1145,10 @@ async function sendMessage(rawText) {
     appendMessage(
       "error",
       isSubIssue
-        ? "クレジットの上限に達しました。"
-        : `返答の取得に失敗しました: ${err.message}`,
+        ? isJaUi
+          ? "クレジットの上限に達しました。"
+          : "Usage limit reached."
+        : `${isJaUi ? "返答の取得に失敗しました" : "Failed to get a reply"}: ${err.message}`,
     );
   } finally {
     setAwaitingReply(false);
@@ -1140,7 +1196,11 @@ function pickRecorderMimeType() {
 
 async function startMicSession() {
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    throw new Error("このブラウザは音声録音に対応していません");
+    throw new Error(
+      isJaUi
+        ? "このブラウザは音声録音に対応していません"
+        : "This browser doesn't support audio recording",
+    );
   }
   stopMicSession();
 
@@ -1341,7 +1401,7 @@ async function transcribeAndSend(blob, mimeType) {
     await sendMessage(cleaned);
   } catch (err) {
     console.warn("[Palm] Server STT failed:", err);
-    showToast("音声認識に失敗しました", 2000);
+    showToast(isJaUi ? "音声認識に失敗しました" : "Speech recognition failed", 2000);
   } finally {
     isTranscribing = false;
     syncControls();
@@ -1362,7 +1422,7 @@ micBtn.addEventListener("click", async () => {
         await startMicSession();
       } catch (err) {
         liveVoiceEnabled = false;
-        showToast("マイクを許可してください", 2200);
+        showToast(isJaUi ? "マイクを許可してください" : "Please allow microphone access", 2200);
         syncControls();
         return;
       }
@@ -1371,10 +1431,10 @@ micBtn.addEventListener("click", async () => {
       await vadAudioCtx.resume().catch(() => {});
     }
     startVadLoop();
-    showToast("ライブ会話 ON");
+    showToast(isJaUi ? "ライブ会話 ON" : "Live chat ON");
   } else {
     abortCurrentRecording();
-    showToast("ライブ会話 OFF");
+    showToast(isJaUi ? "ライブ会話 OFF" : "Live chat OFF");
   }
   syncControls();
 });
@@ -1468,7 +1528,7 @@ startBtn.addEventListener("click", async () => {
     isLaunching = false;
     startBtn.disabled = false;
     startBtn.textContent = isJaUi ? "もう一度試す" : "Try Again";
-    startHint.textContent = `起動エラー: ${err.message}`;
+    startHint.textContent = `${isJaUi ? "起動エラー" : "Launch error"}: ${err.message}`;
   }
 });
 
@@ -1478,7 +1538,11 @@ async function bootstrap() {
   try {
     appConfig = await request("/api/config");
     if (appConfig.mock) {
-      throw new Error("モックモードではアバターを起動できません");
+      throw new Error(
+        isJaUi
+          ? "モックモードではアバターを起動できません"
+          : "Avatar can't launch in mock mode",
+      );
     }
 
     const [target] = await Promise.all([
@@ -1490,7 +1554,11 @@ async function bootstrap() {
 
     selectedTarget = target;
     if (!selectedTarget?.avatarId || !selectedTarget?.sceneId) {
-      throw new Error("アバターまたは透明シーンの取得に失敗しました");
+      throw new Error(
+        isJaUi
+          ? "アバターまたは透明シーンの取得に失敗しました"
+          : "Failed to load avatar or transparent scene",
+      );
     }
 
     startBtn.disabled = false;
@@ -1498,7 +1566,7 @@ async function bootstrap() {
   } catch (err) {
     console.error("[Palm] Bootstrap failed:", err);
     startBtn.disabled = true;
-    startBtn.textContent = "起動できません";
+    startBtn.textContent = isJaUi ? "起動できません" : "Unavailable";
     startHint.textContent = err.message;
   }
 }
