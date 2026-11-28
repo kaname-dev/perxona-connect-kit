@@ -760,8 +760,21 @@ presenter.addEventListener("CONNECT_KEY_REJECTED", () => {
 
 // ── Speak / Interrupt ──────────────────────────────────────────────────────
 
+async function fetchElevenLabsAudio(text) {
+  const res = await fetch("/api/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  });
+  if (!res.ok) {
+    throw new Error(`TTS HTTP ${res.status}`);
+  }
+  return res.arrayBuffer();
+}
+
 async function speak(text, tone = inferEmotion(text)) {
-  if (!presenterReady || !text.trim()) return false;
+  const trimmed = text.trim();
+  if (!presenterReady || !trimmed) return false;
   presenter.setThinking?.(false);
   if (document.hidden) return false;
 
@@ -769,7 +782,25 @@ async function speak(text, tone = inferEmotion(text)) {
   setSpeaking(true);
 
   try {
-    const result = await presenter.present(text.trim(), tone);
+    // Prefer ElevenLabs TTS + presentWithAudio() when configured on the server;
+    // gracefully fall back to Perxona's built-in present() if TTS fails.
+    if (appConfig?.tts && typeof presenter.presentWithAudio === "function") {
+      try {
+        const audioBuf = await fetchElevenLabsAudio(trimmed);
+        const result = await presenter.presentWithAudio(audioBuf, trimmed, tone);
+        if (result?.success) return true;
+        console.warn(
+          `[Palm] presentWithAudio() failed (${result?.code}), falling back to present(): ${result?.message ?? ""}`,
+        );
+      } catch (ttsErr) {
+        console.warn(
+          "[Palm] ElevenLabs TTS unavailable, falling back to present():",
+          ttsErr,
+        );
+      }
+    }
+
+    const result = await presenter.present(trimmed, tone);
     if (!result?.success) {
       console.error(
         `[Palm] present() failed (${result?.code}): ${result?.message ?? ""}`,
@@ -782,7 +813,7 @@ async function speak(text, tone = inferEmotion(text)) {
     }
     return true;
   } catch (err) {
-    console.error("[Palm] present() threw:", err);
+    console.error("[Palm] speak() threw:", err);
     return false;
   }
 }

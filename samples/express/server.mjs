@@ -823,6 +823,9 @@ app.get(
     res.json({
       mock: USE_MOCK,
       chat: Boolean(process.env.LLM_API_KEY),
+      tts: Boolean(
+        process.env.ELEVENLABS_API_KEY && process.env.ELEVENLABS_VOICE_ID,
+      ),
       presenterUrl: PRESENTER_URL,
       fixedTarget: target,
       chatbotId,
@@ -1329,6 +1332,65 @@ app.post(
     res.json(await api.chatWithChatbot(id, messages, CONNECT_SECRET_KEY));
   }),
 );
+
+// POST /api/tts
+// Request:  { text }
+// Returns:  audio/mpeg (MP3) synthesized by ElevenLabs (eleven_flash_v2_5).
+// Security: ELEVENLABS_API_KEY stays strictly server-side; never sent to browser.
+const TTS_MAX_CHARS = 1000;
+app.post("/api/tts", async (req, res) => {
+  const apiKey = process.env.ELEVENLABS_API_KEY;
+  const voiceId = process.env.ELEVENLABS_VOICE_ID;
+  if (!apiKey || !voiceId) {
+    res.status(501).json({
+      error:
+        "ElevenLabs TTS is not configured. Set ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID.",
+    });
+    return;
+  }
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  if (!text) {
+    res.status(400).json({ error: "'text' must be a non-empty string." });
+    return;
+  }
+  if (text.length > TTS_MAX_CHARS) {
+    res
+      .status(400)
+      .json({ error: `'text' must be ${TTS_MAX_CHARS} characters or fewer.` });
+    return;
+  }
+  try {
+    const upstream = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
+      {
+        method: "POST",
+        headers: {
+          "xi-api-key": apiKey,
+          "Content-Type": "application/json",
+          Accept: "audio/mpeg",
+        },
+        body: JSON.stringify({
+          text,
+          model_id: "eleven_flash_v2_5",
+        }),
+      },
+    );
+    if (!upstream.ok) {
+      console.error(`POST /api/tts → ${upstream.status}: ElevenLabs TTS failed`);
+      res.status(502).json({ error: "ElevenLabs TTS request failed." });
+      return;
+    }
+    const audioBuffer = Buffer.from(await upstream.arrayBuffer());
+    res.set({
+      "Content-Type": "audio/mpeg",
+      "Cache-Control": "no-store",
+    });
+    res.send(audioBuffer);
+  } catch (err) {
+    console.error(`POST /api/tts → 502: ${formatLogText(err.message)}`);
+    res.status(502).json({ error: "ElevenLabs TTS upstream unreachable." });
+  }
+});
 
 // POST /api/chat
 // Request: { messages: [...] } (OpenAI chat format).
