@@ -25,6 +25,9 @@ const palmGuide = document.getElementById("palm-guide");
 const toastEl = document.getElementById("toast");
 
 const topActions = document.getElementById("top-actions");
+const langBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("lang-btn")
+);
 const calibrateBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("calibrate-btn")
 );
@@ -105,9 +108,7 @@ let isSpeaking = false;
 let liveVoiceEnabled = false;
 let isListening = false;
 let resumeMicTimer = null;
-// Speech recognition language for the next utterance. Browsers accept only one
-// language per recognizer, so it follows the language the user last spoke/typed.
-let speechLang = "ja-JP";
+let speechLang = "ja-JP"; // toggles between "ja-JP" and "en-US"
 
 // Camera, AR & calibration state
 let cameraStream = null;
@@ -229,6 +230,7 @@ function syncControls() {
   sendBtn.disabled = busy || !canChat();
   stopBtn.hidden = !isSpeaking;
 
+  micBtn.classList.toggle("needs-tap", micNeedsTap);
   micBtn.classList.toggle("is-live", liveVoiceEnabled && !isListening);
   micBtn.classList.toggle("is-listening", isListening);
   micIcon.textContent = liveVoiceEnabled ? "mic" : "mic_off";
@@ -236,10 +238,33 @@ function syncControls() {
 
 function setSpeaking(speaking) {
   isSpeaking = speaking;
+  if (!speaking) {
+    clearSpeakFailsafe();
+    // Hand the audio session back to the OS so the mic can capture again
+    setAudioSessionType("auto");
+  }
   syncControls();
   if (!speaking && liveVoiceEnabled && presenterReady && !isAwaitingReply) {
     scheduleMicResume(350);
   }
+}
+
+// If ALL_PERFORMANCE_FINISHED never arrives, release the speaking lock anyway
+// so the mic (and the Send button) can never stay stuck off.
+let speakFailsafeTimer = null;
+function clearSpeakFailsafe() {
+  if (speakFailsafeTimer) {
+    clearTimeout(speakFailsafeTimer);
+    speakFailsafeTimer = null;
+  }
+}
+function armSpeakFailsafe(text) {
+  clearSpeakFailsafe();
+  const ms = clamp(2000 + text.length * 280, 4000, 30000);
+  speakFailsafeTimer = setTimeout(() => {
+    speakFailsafeTimer = null;
+    if (isSpeaking) setSpeaking(false);
+  }, ms);
 }
 
 function setAwaitingReply(awaiting) {
@@ -721,7 +746,7 @@ function attachPresenterListeners(el) {
         }
 
         // Start live hands-free mic automatically if supported (no auto-speech greeting)
-        if (recognition) {
+        if (SpeechRecognitionCtor) {
           liveVoiceEnabled = true;
           syncControls();
           scheduleMicResume(400);
@@ -796,6 +821,20 @@ function endSession() {
 
 endSessionBtn.addEventListener("click", endSession);
 
+// ── iOS AudioSession helper (forces loud speaker output instead of earpiece)
+
+function setAudioSessionType(type) {
+  try {
+    if ("audioSession" in navigator && navigator.audioSession) {
+      navigator.audioSession.type = type;
+    }
+  } catch {
+    // Not supported on this browser
+  }
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // ── Speak / Interrupt ──────────────────────────────────────────────────────
 
 async function fetchElevenLabsAudio(text) {
@@ -814,22 +853,32 @@ async function speak(text, tone = inferEmotion(text)) {
   presenter.setThinking?.(false);
   if (document.hidden) return false;
 
-  // Pause mic before speaking so avatar audio doesn't trigger phone-call mode or echo
+  // Release mic and switch iOS audio session to "playback" (loudspeaker)
   clearMicResumeTimer();
-  pauseListening();
+  const wasListening = isListening;
+  pauseListening(true);
+  setAudioSessionType("playback");
+  if (wasListening) await wait(160);
+  await presenter.resumeAudioPlayback?.();
+
   setSpeaking(true);
 
   try {
     if (appConfig?.tts && typeof presenter.presentWithAudio === "function") {
       try {
         const audioBuf = await fetchElevenLabsAudio(trimmed);
+        setAudioSessionType("playback");
         const result = await presenter.presentWithAudio(audioBuf, trimmed, tone);
-        if (result?.success) return true;
+        if (result?.success) {
+          armSpeakFailsafe(trimmed);
+          return true;
+        }
       } catch (ttsErr) {
         console.warn("[Palm] ElevenLabs fallback to present():", ttsErr);
       }
     }
 
+    setAudioSessionType("playback");
     const result = await presenter.present(trimmed, tone);
     if (!result?.success) {
       appendMessage(
@@ -838,6 +887,7 @@ async function speak(text, tone = inferEmotion(text)) {
       );
       return false;
     }
+    armSpeakFailsafe(trimmed);
     return true;
   } catch (err) {
     console.error("[Palm] speak() threw:", err);
@@ -871,8 +921,10 @@ async function sendMessage(rawText) {
   const text = rawText.trim();
   if (!text || isAwaitingReply || isSpeaking || !canChat()) return;
 
-  // Follow the language the user actually used for the next recognition turn
-  speechLang = detectLang(text) ?? speechLang;
+  // Follow the language the user actually used, so the next utterance is
+  // recognized in that language (the JA/EN button remains a manual override).
+  const detected = detectLang(text);
+  if (detected && detected !== speechLang) setSpeechLang(detected);
 
   clearMicResumeTimer();
   pauseListening();
@@ -927,7 +979,15 @@ chatForm.addEventListener("submit", (e) => {
 
 const SpeechRecognitionCtor =
   window.SpeechRecognition || window.webkitSpeechRecognition || null;
+
+// The recognition session currently in use. A brand-new instance is created for
+// every listening turn: reusing one instance after stop()/end on iOS Safari often
+// leaves it silently dead after the first turn (the "only the first input works" bug).
 let recognition = null;
+let lastStartAt = 0;
+// iOS Safari only lets the mic start from a user tap. When the browser refuses an
+// automatic start we wait for the next tap instead of retrying forever.
+let micNeedsTap = false;
 
 function clearMicResumeTimer() {
   if (resumeMicTimer) {
@@ -938,7 +998,7 @@ function clearMicResumeTimer() {
 
 function scheduleMicResume(delayMs = 300) {
   clearMicResumeTimer();
-  if (!liveVoiceEnabled || !recognition || !presenterReady || isSpeaking || isAwaitingReply || document.hidden) {
+  if (!liveVoiceEnabled || !SpeechRecognitionCtor || !presenterReady || isSpeaking || isAwaitingReply || document.hidden) {
     return;
   }
   resumeMicTimer = setTimeout(() => {
@@ -947,52 +1007,47 @@ function scheduleMicResume(delayMs = 300) {
   }, delayMs);
 }
 
-/**
- * Rough language check for the user's own text: any kana/kanji means Japanese,
- * plain Latin letters mean English. Returns null when undecidable (digits, emoji).
- */
-function detectLang(text) {
-  if (/[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]/.test(text)) return "ja-JP";
-  if (/[A-Za-z]/.test(text)) return "en-US";
-  return null;
-}
-
 function startListening() {
-  if (!recognition || isListening || isSpeaking || isAwaitingReply || !presenterReady) {
+  if (!SpeechRecognitionCtor || isListening || isSpeaking || isAwaitingReply || !presenterReady) {
     return;
   }
-  recognition.lang = speechLang;
+  if (micNeedsTap) return;
+  // A start was just requested (e.g. by a tap and the watchdog at once): don't restart it
+  if (recognition && Date.now() - lastStartAt < 400) return;
+  if (recognition) {
+    // Retire the previous session; its late events are ignored by the identity check
+    const old = recognition;
+    recognition = null;
+    try {
+      old.abort();
+    } catch {}
+  }
+  const rec = createRecognition();
+  recognition = rec;
+  lastStartAt = Date.now();
   try {
-    recognition.start();
+    rec.start();
   } catch {
-    // Already started or requires user tap on strict iOS policy
+    if (recognition === rec) recognition = null;
+    scheduleMicResume(800);
   }
 }
 
-function pauseListening() {
-  if (!recognition || !isListening) return;
-  try {
-    recognition.stop();
-  } catch {}
-  isListening = false;
-  presenter.setListening?.(false);
-  syncControls();
-}
+function createRecognition() {
+  const rec = new SpeechRecognitionCtor();
+  rec.lang = speechLang;
+  rec.interimResults = true;
+  rec.continuous = false;
 
-if (SpeechRecognitionCtor) {
-  micBtn.hidden = false;
-  recognition = new SpeechRecognitionCtor();
-  recognition.lang = "ja-JP";
-  recognition.interimResults = true;
-  recognition.continuous = false;
-
-  recognition.addEventListener("start", () => {
+  rec.addEventListener("start", () => {
+    if (rec !== recognition) return;
     isListening = true;
     presenter.setListening?.(true);
     syncControls();
   });
 
-  recognition.addEventListener("result", (event) => {
+  rec.addEventListener("result", (event) => {
+    if (rec !== recognition) return;
     let transcript = "";
     let isFinal = false;
     for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -1006,22 +1061,30 @@ if (SpeechRecognitionCtor) {
     }
   });
 
-  recognition.addEventListener("error", (event) => {
+  rec.addEventListener("error", (event) => {
+    if (rec !== recognition) return;
     isListening = false;
     presenter.setListening?.(false);
     syncControls();
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-      liveVoiceEnabled = false;
+      // The browser wants a user gesture (or permission) before listening again
+      micNeedsTap = true;
       syncControls();
+      showToast("画面をタップするとマイクが再開します", 3000);
       return;
     }
-    // Transient errors (no-speech, aborted) -> keep live mode listening
+    // "aborted" is our own stop; everything else is shown once so it can be diagnosed
+    if (event.error !== "aborted" && event.error !== "no-speech") {
+      showToast(`マイク: ${event.error}`, 2000);
+    }
     if (liveVoiceEnabled && !isSpeaking && !isAwaitingReply) {
-      scheduleMicResume(500);
+      scheduleMicResume(800);
     }
   });
 
-  recognition.addEventListener("end", () => {
+  rec.addEventListener("end", () => {
+    if (rec !== recognition) return;
+    recognition = null;
     isListening = false;
     presenter.setListening?.(false);
     syncControls();
@@ -1030,7 +1093,92 @@ if (SpeechRecognitionCtor) {
     }
   });
 
+  return rec;
+}
+
+// Safety net: whenever live mode is ON and nothing is busy, make sure the mic is
+// listening. Covers any missed event (end/error/ALL_PERFORMANCE_FINISHED) so the
+// mic never stays off by accident.
+setInterval(() => {
+  if (
+    liveVoiceEnabled &&
+    presenterReady &&
+    !isListening &&
+    !isSpeaking &&
+    !isAwaitingReply &&
+    !resumeMicTimer &&
+    !document.hidden &&
+    (!recognition || Date.now() - lastStartAt > 6000)
+  ) {
+    startListening();
+  }
+}, 1500);
+
+function pauseListening(immediate = false) {
+  // Stop whatever session exists, even one that has not fired "start" yet, so the
+  // mic can never keep listening to the avatar's own voice.
+  if (recognition) {
+    try {
+      if (immediate) {
+        recognition.abort();
+      } else {
+        recognition.stop();
+      }
+    } catch {}
+  }
+  isListening = false;
+  presenter.setListening?.(false);
+  syncControls();
+}
+
+/**
+ * Rough language check for the user's own text: any kana/kanji means Japanese,
+ * plain Latin letters mean English. Returns null when undecidable (digits, emoji).
+ */
+function detectLang(text) {
+  if (/[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]/.test(text)) return "ja-JP";
+  if (/[A-Za-z]/.test(text)) return "en-US";
+  return null;
+}
+
+/** Single place that changes the recognition language and its visible labels. */
+function setSpeechLang(lang) {
+  speechLang = lang;
+  const isEn = lang === "en-US";
+  langBtn.textContent = isEn ? "EN" : "JA";
+  chatInput.placeholder = isEn ? "Speak or type…" : "話しかけるか入力…";
+}
+
+langBtn.addEventListener("click", () => {
+  setSpeechLang(speechLang === "ja-JP" ? "en-US" : "ja-JP");
+  const isEn = speechLang === "en-US";
+  showToast(isEn ? "English" : "日本語");
+
+  if (SpeechRecognitionCtor && isListening) {
+    pauseListening(true);
+    scheduleMicResume(200);
+  }
+});
+
+if (SpeechRecognitionCtor) {
+  micBtn.hidden = false;
+
+  // Any tap on the screen can (re)start the mic when the browser asked for one.
+  // Started synchronously inside the tap so iOS accepts it.
+  document.addEventListener(
+    "pointerdown",
+    () => {
+      if (!micNeedsTap || !liveVoiceEnabled || isSpeaking || isAwaitingReply) return;
+      micNeedsTap = false;
+      clearMicResumeTimer();
+      startListening();
+      syncControls();
+    },
+    true,
+  );
+
   micBtn.addEventListener("click", () => {
+    micNeedsTap = false;
     liveVoiceEnabled = !liveVoiceEnabled;
     if (liveVoiceEnabled) {
       if (!isSpeaking && !isAwaitingReply) {
@@ -1039,7 +1187,7 @@ if (SpeechRecognitionCtor) {
       showToast("ライブ会話 ON");
     } else {
       clearMicResumeTimer();
-      pauseListening();
+      pauseListening(true);
       showToast("ライブ会話 OFF");
     }
     syncControls();

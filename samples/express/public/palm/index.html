@@ -44,6 +44,15 @@
         <div class="top-actions" id="top-actions" hidden>
           <button
             type="button"
+            class="circle-btn circle-btn--lang"
+            id="lang-btn"
+            aria-label="音声認識の言語を切替"
+            title="音声認識の言語 (JA / EN)"
+          >
+            JA
+          </button>
+          <button
+            type="button"
             class="circle-btn"
             id="calibrate-btn"
             aria-label="傾きをキャリブレーション"
@@ -109,7 +118,7 @@
             type="text"
             class="chat-input"
             id="chat-input"
-            placeholder="話しかける / Speak or type…"
+            placeholder="話しかけるか入力…"
             maxlength="400"
             enterkeyhint="send"
           />
