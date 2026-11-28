@@ -1,11 +1,13 @@
 /**
- * Palm Companion — AR手のひらアシスタント (Stage A + B)
+ * Palm Companion — AR手のひらアシスタント (Stage A + B + C)
  *
- * - Perxona Connect Kit (`<sv-presenter>` with built-in catalog avatar & transparent scene)
- * - Rear camera (`getUserMedia`) fullscreen background (processed strictly in-browser)
- * - MediaPipe Hand Landmarker (`@mediapipe/tasks-vision`) for real-time palm tracking
- * - One Euro Filter smoothing + fade in/out when hand opens / closes or leaves frame
- * - Instant toggle between AR palm-tracking mode and fixed overlay fallback
+ * - Built-in Perxona Connect Kit catalog avatar + transparent background scene
+ * - Rear camera (`getUserMedia`) fullscreen background (strictly in-browser)
+ * - MediaPipe Hand Landmarker (`@mediapipe/tasks-vision`) for palm position, scale,
+ *   and 3D hand-tilt (`worldLandmarks` → `setCameraOrbit` yaw/pitch/roll) so the
+ *   avatar follows the hand's 3D tilt rather than tilting awkwardly with the camera
+ * - Grounded contact shadow + drop shadow for 3D depth on the palm
+ * - Server-managed chatbot (`POST /api/palm/chat`) so chat & speech work out of the box
  */
 
 /** @typedef {import('@perxona/presenter-types').PresenterStatusEvent} PresenterStatusEvent */
@@ -21,6 +23,7 @@ const cameraVideo = /** @type {HTMLVideoElement} */ (
 );
 const avatarLayer = document.getElementById("avatar-layer");
 const avatarRig = document.getElementById("avatar-rig");
+const palmShadow = document.getElementById("palm-shadow");
 const palmGuide = document.getElementById("palm-guide");
 
 const startOverlay = document.getElementById("start-overlay");
@@ -75,6 +78,17 @@ const RIG_ANCHOR_X = RIG_WIDTH * 0.5;
 const RIG_ANCHOR_Y = RIG_HEIGHT * 0.85;
 const PALM_LOST_GRACE_MS = 220;
 
+// 3D Camera Orbit defaults for grounded miniature depth
+const BASE_ORBIT = {
+  target: { bone: "hips" },
+  distance: 2.35,
+  yaw: -10,
+  pitch: 14,
+  roll: 0,
+  fov: 36,
+};
+const ORBIT_MIN_INTERVAL_MS = 45;
+
 const CREDIT_EXHAUSTED_CODE = 1003;
 const NO_SUBSCRIPTION_CODE = 14005;
 const MAX_HISTORY_TURNS = 20;
@@ -82,16 +96,10 @@ const MAX_HISTORY_TURNS = 20;
 const GREETING =
   "やっほー！手のひらの上でいつでも話聞くよ。今日はどんな感じ？";
 
-const OWN_LLM_SYSTEM_PROMPT =
-  "あなたは手のひらサイズの小さなAIコンパニオンです。" +
-  "ユーザーにとって気軽に話しかけられる、やさしく親しみやすい相棒として振る舞ってください。" +
-  "返答は音声で読み上げられるため、1〜2文の短い自然な話し言葉で答え、マークダウン記号は一切使わないでください。";
-
 // ── App state ──────────────────────────────────────────────────────────────
 
 let appConfig = null;
 let selectedTarget = null;
-let activeChatbotId = null;
 let presenterEngineReady = false;
 let presenterReady = false;
 let isLaunching = false;
@@ -109,11 +117,16 @@ let frameCounter = 0;
 let lastVideoTime = -1;
 let lastPalmSeenAt = 0;
 let palmVisible = false;
+let lastOrbitSentAt = 0;
+let lastOrbitValues = { yaw: BASE_ORBIT.yaw, pitch: BASE_ORBIT.pitch, roll: 0 };
 
 /** @type {{ role: "user" | "assistant", text: string }[]} */
 const chatHistory = [];
 
-// ── One Euro Filter (jitter reduction for palm pose) ───────────────────────
+// ── Math & One Euro Filter ─────────────────────────────────────────────────
+
+const clamp = (v, min, max) => Math.min(Math.max(v, min), max);
+const RAD_TO_DEG = 180 / Math.PI;
 
 class LowPassFilter {
   constructor() {
@@ -170,8 +183,9 @@ const poseFilters = {
   x: new OneEuroFilter({ minCutoff: 1.8, beta: 0.06 }),
   y: new OneEuroFilter({ minCutoff: 1.8, beta: 0.06 }),
   scale: new OneEuroFilter({ minCutoff: 1.2, beta: 0.03 }),
-  sinA: new OneEuroFilter({ minCutoff: 1.5, beta: 0.03 }),
-  cosA: new OneEuroFilter({ minCutoff: 1.5, beta: 0.03 }),
+  yaw: new OneEuroFilter({ minCutoff: 1.2, beta: 0.02 }),
+  pitch: new OneEuroFilter({ minCutoff: 1.2, beta: 0.02 }),
+  roll: new OneEuroFilter({ minCutoff: 1.2, beta: 0.02 }),
 };
 
 function resetPoseFilters() {
@@ -252,7 +266,6 @@ async function startCamera(mode = facingMode) {
   try {
     stream = await navigator.mediaDevices.getUserMedia(constraints);
   } catch {
-    // Fallback to any available camera (e.g. laptop webcam)
     stream = await navigator.mediaDevices.getUserMedia({
       video: true,
       audio: false,
@@ -336,16 +349,14 @@ function landmarkToScreen(lm, vw, vh, cw, ch, mirrored) {
 
 /**
  * Determine whether the hand is open (palm spread) rather than closed into a fist.
- * Comparing fingertip distance vs knuckle distance from the wrist works reliably
- * for both left/right hands and front/rear cameras.
  */
 function isHandOpen(landmarks) {
   const wrist = landmarks[0];
   const pairs = [
-    [8, 5],   // index
-    [12, 9],  // middle
-    [16, 13], // ring
-    [20, 17], // pinky
+    [8, 5],
+    [12, 9],
+    [16, 13],
+    [20, 17],
   ];
   let extendedCount = 0;
   for (const [tipIdx, mcpIdx] of pairs) {
@@ -353,9 +364,107 @@ function isHandOpen(landmarks) {
     const mcp = landmarks[mcpIdx];
     const tipDist = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
     const mcpDist = Math.hypot(mcp.x - wrist.x, mcp.y - wrist.y);
-    if (tipDist > mcpDist * 1.18) extendedCount++;
+    if (tipDist > mcpDist * 1.16) extendedCount++;
   }
   return extendedCount >= 3;
+}
+
+/**
+ * Compute 3D hand tilt (yaw, pitch, roll in degrees) from MediaPipe 3D worldLandmarks.
+ * Uses the palm plane normal (cross product of wrist->middle and index->pinky) so the
+ * avatar's 3D camera orbit follows how the user tilts/twists their hand, instead of
+ * rotating awkwardly with the phone's 2D roll.
+ */
+function computeHandOrbit(worldLandmarks, mirrored) {
+  const w0 = worldLandmarks[0];
+  const w5 = worldLandmarks[5];
+  const w9 = worldLandmarks[9];
+  const w17 = worldLandmarks[17];
+
+  const signX = mirrored ? -1 : 1;
+
+  // Across-palm vector (index MCP -> pinky MCP)
+  const ux = (w17.x - w5.x) * signX;
+  const uy = w17.y - w5.y;
+  const uz = w17.z - w5.z;
+  const uLen = Math.hypot(ux, uy, uz) || 1;
+  const u = { x: ux / uLen, y: uy / uLen, z: uz / uLen };
+
+  // Along-palm vector (wrist -> middle MCP)
+  const vx = (w9.x - w0.x) * signX;
+  const vy = w9.y - w0.y;
+  const vz = w9.z - w0.z;
+  const vLen = Math.hypot(vx, vy, vz) || 1;
+  const v = { x: vx / vLen, y: vy / vLen, z: vz / vLen };
+
+  // Palm normal = normalize(u x v), flipped to face toward camera (z < 0)
+  let nx = u.y * v.z - u.z * v.y;
+  let ny = u.z * v.x - u.x * v.z;
+  let nz = u.x * v.y - u.y * v.x;
+  const nLen = Math.hypot(nx, ny, nz) || 1;
+  nx /= nLen;
+  ny /= nLen;
+  nz /= nLen;
+  if (nz > 0) {
+    nx = -nx;
+    ny = -ny;
+    nz = -nz;
+  }
+
+  // Yaw: twisting the palm left/right rotates the 3D view around the avatar
+  const yaw = clamp(Math.atan2(nx, -nz) * RAD_TO_DEG * 1.15, -55, 55);
+
+  // Pitch: laying the palm flat raises the camera angle (looking down at the avatar)
+  // MediaPipe Y points downward, so an upward-facing palm has ny < 0 -> positive pitch
+  const palmUpTilt = Math.asin(clamp(-ny, -0.95, 0.95)) * RAD_TO_DEG;
+  const pitch = clamp(12 + palmUpTilt * 0.65, -8, 48);
+
+  // Roll: subtle side-to-side tilt of the hand plane (clamped tightly so camera tilt never tips avatar over)
+  const acrossTilt = Math.atan2(uy, Math.abs(ux) + 1e-4) * RAD_TO_DEG;
+  const roll = clamp(acrossTilt * 0.35, -16, 16);
+
+  return { yaw, pitch, roll };
+}
+
+function applyCameraOrbit(yaw, pitch, roll, now) {
+  if (!presenterReady || typeof presenter.setCameraOrbit !== "function") return;
+  if (now - lastOrbitSentAt < ORBIT_MIN_INTERVAL_MS) return;
+
+  const delta =
+    Math.abs(yaw - lastOrbitValues.yaw) +
+    Math.abs(pitch - lastOrbitValues.pitch) +
+    Math.abs(roll - lastOrbitValues.roll);
+  if (delta < 0.6) return;
+
+  lastOrbitSentAt = now;
+  lastOrbitValues = { yaw, pitch, roll };
+
+  try {
+    presenter.setCameraOrbit({
+      target: BASE_ORBIT.target,
+      distance: BASE_ORBIT.distance,
+      yaw: Number(yaw.toFixed(1)),
+      pitch: Number(pitch.toFixed(1)),
+      roll: Number(roll.toFixed(1)),
+      fov: BASE_ORBIT.fov,
+    });
+  } catch (err) {
+    console.debug("[Palm] setCameraOrbit skipped:", err);
+  }
+}
+
+function applyDefault3DOrbit() {
+  if (!presenterReady || typeof presenter.setCameraOrbit !== "function") return;
+  lastOrbitValues = {
+    yaw: BASE_ORBIT.yaw,
+    pitch: BASE_ORBIT.pitch,
+    roll: BASE_ORBIT.roll,
+  };
+  try {
+    presenter.setCameraOrbit({ ...BASE_ORBIT });
+  } catch {
+    presenter.updateCameraAngle?.("fullbody");
+  }
 }
 
 function setPalmVisible(visible) {
@@ -384,6 +493,8 @@ function setArTrackingMode(enabled) {
     stopTrackingLoop();
     palmGuide.hidden = true;
     avatarRig.style.transform = "";
+    palmShadow.style.transform = "translateX(-50%)";
+    applyDefault3DOrbit();
   }
 }
 
@@ -408,6 +519,7 @@ function startTrackingLoop() {
 
     const result = handLandmarker.detectForVideo(cameraVideo, now);
     const landmarks = result?.landmarks?.[0];
+    const worldLandmarks = result?.worldLandmarks?.[0];
 
     if (landmarks && isHandOpen(landmarks)) {
       const vw = cameraVideo.videoWidth;
@@ -430,26 +542,34 @@ function startTrackingLoop() {
 
       // Palm width (index MCP to pinky MCP, ~8cm real world) drives scale
       const palmWidthPx = Math.hypot(p5.x - p17.x, p5.y - p17.y);
-      const rawScale = Math.min(Math.max((palmWidthPx * 2.4) / RIG_WIDTH, 0.35), 2.1);
-
-      // Orientation: wrist (0) -> middle MCP (9), upright = 0 rad
-      const rawAngle = Math.atan2(p9.y - p0.y, p9.x - p0.x) + Math.PI / 2;
+      const rawScale = clamp((palmWidthPx * 2.5) / RIG_WIDTH, 0.38, 2.1);
 
       if (!palmVisible) resetPoseFilters();
 
       const x = poseFilters.x.filter(rawFootX, now);
       const y = poseFilters.y.filter(rawFootY, now);
       const scale = poseFilters.scale.filter(rawScale, now);
-      const sinA = poseFilters.sinA.filter(Math.sin(rawAngle), now);
-      const cosA = poseFilters.cosA.filter(Math.cos(rawAngle), now);
-      const angle = Math.atan2(sinA, cosA);
 
+      // Keep the 2D container upright (no 2D CSS rotate tied to phone/camera angle)
+      // and drive 3D perspective strictly from the hand's 3D tilt via setCameraOrbit.
       const tx = x - RIG_ANCHOR_X;
       const ty = y - RIG_ANCHOR_Y;
       avatarRig.style.transform =
         `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) ` +
-        `rotate(${angle.toFixed(3)}rad) ` +
         `scale(${scale.toFixed(3)})`;
+
+      if (worldLandmarks) {
+        const rawOrbit = computeHandOrbit(worldLandmarks, mirrored);
+        const yaw = poseFilters.yaw.filter(rawOrbit.yaw, now);
+        const pitch = poseFilters.pitch.filter(rawOrbit.pitch, now);
+        const roll = poseFilters.roll.filter(rawOrbit.roll, now);
+
+        applyCameraOrbit(yaw, pitch, roll, now);
+
+        // Adjust contact shadow flatness with hand pitch for extra 3D realism
+        const shadowScaleY = clamp(0.65 + (pitch / 50) * 0.65, 0.55, 1.35);
+        palmShadow.style.transform = `translateX(-50%) scaleY(${shadowScaleY.toFixed(2)})`;
+      }
 
       lastPalmSeenAt = now;
       setPalmVisible(true);
@@ -509,7 +629,7 @@ function appendMessage(role, text) {
 }
 
 function canChat() {
-  return Boolean(activeChatbotId || appConfig?.chat);
+  return Boolean(appConfig && !appConfig.mock);
 }
 
 function syncControls() {
@@ -600,9 +720,9 @@ presenter.addEventListener(
       chatHud.hidden = false;
       setStatus("準備完了", "ready");
       presenter.updateCameraAngle?.("fullbody");
+      applyDefault3DOrbit();
       syncControls();
 
-      // Enable AR palm tracking if camera + hand landmarker are ready
       if (cameraStream && handLandmarker) {
         setArTrackingMode(true);
       }
@@ -678,13 +798,10 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden && isSpeaking) interruptSpeaking();
 });
 
-// ── Chat submission ────────────────────────────────────────────────────────
+// ── Chat submission (via server-managed /api/palm/chat) ────────────────────
 
 const toConnectMessages = (turns) =>
   turns.map(({ role, text }) => ({ role, parts: [{ type: "text", text }] }));
-
-const toOpenAiMessages = (turns) =>
-  turns.map(({ role, text }) => ({ role, content: text }));
 
 async function sendMessage(rawText) {
   const text = rawText.trim();
@@ -701,30 +818,15 @@ async function sendMessage(rawText) {
   let queued = false;
   try {
     const windowed = chatHistory.slice(-MAX_HISTORY_TURNS);
-    let reply = null;
+    const res = await request("/api/palm/chat", {
+      messages: toConnectMessages(windowed),
+    });
 
-    if (activeChatbotId) {
-      const res = await request(`/api/chatbots/${activeChatbotId}/chat`, {
-        messages: toConnectMessages(windowed),
-      });
-      if (res.status === "succeeded" && res.reply_text) {
-        reply = res.reply_text.trim();
-      } else {
-        throw new Error(`chatbot status: ${res.status}`);
-      }
-    } else if (appConfig?.chat) {
-      const res = await request("/api/chat", {
-        messages: [
-          { role: "system", content: OWN_LLM_SYSTEM_PROMPT },
-          ...toOpenAiMessages(windowed),
-        ],
-      });
-      reply = res.choices?.[0]?.message?.content?.trim() || null;
-      if (!reply) throw new Error("empty reply from /api/chat");
+    if (res.status !== "succeeded" || !res.reply_text) {
+      throw new Error(`chatbot status: ${res.status ?? "unknown"}`);
     }
 
-    if (!reply) throw new Error("返答を取得できませんでした");
-
+    const reply = res.reply_text.trim();
     appendMessage("assistant", reply);
     chatHistory.push({ role: "assistant", text: reply });
     queued = await speak(reply);
@@ -877,8 +979,6 @@ startBtn.addEventListener("click", async () => {
     // Must run directly inside the tap gesture for iOS Safari autoplay policy
     await presenter.resumeAudioPlayback?.();
 
-    // Start camera & Hand Landmarker in parallel with connect key fetch.
-    // Camera / MediaPipe failures degrade gracefully to fixed overlay mode.
     const [keyRes] = await Promise.all([
       request("/api/connect-key"),
       startCamera("environment").catch((err) => {
@@ -910,13 +1010,7 @@ async function bootstrap() {
       throw new Error("モックモードではアバターを起動できません");
     }
 
-    activeChatbotId = appConfig.chatbotId ?? null;
-
-    if (!canChat()) {
-      prereqNotice.innerHTML =
-        'チャットボットが未作成です。<a href="/demos/studio/" target="_blank" rel="noopener">Studio</a> で手のひらアシスタント用のボットを作成してから再読み込みしてください（AR表示の確認だけならこのまま開始できます）。';
-      prereqNotice.hidden = false;
-    }
+    prereqNotice.hidden = true;
 
     const [target] = await Promise.all([
       resolvePalmTarget(appConfig),

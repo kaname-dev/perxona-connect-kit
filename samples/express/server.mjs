@@ -1276,6 +1276,60 @@ app.post(
   }),
 );
 
+// Dedicated server-managed chatbot for Palm Companion (/palm/).
+// Lazily finds or creates a single `[app] Palm Companion` chatbot using the
+// server's secret key so visitors can chat immediately without manual Studio
+// setup, while keeping arbitrary chatbot CRUD protected by ADMIN_TOKEN.
+const PALM_CHATBOT_NAME = `${APP_MANAGED_CHATBOT_PREFIX}Palm Companion`;
+const PALM_CHATBOT_INSTRUCTIONS =
+  "あなたはユーザーの手のひらの上に住んでいる、小さくて親しみやすいAIコンパニオンです。" +
+  "人には少し相談しにくいことも気軽に話せる、やさしく明るい相棒として寄り添ってください。" +
+  "返答は音声でそのまま読み上げられるため、必ず1〜2文の短い自然な話し言葉（ユーザーと同じ言語）で答え、" +
+  "箇条書きやマークダウン記号は一切使わないでください。";
+
+let palmChatbotIdPromise = null;
+async function ensurePalmChatbotId() {
+  palmChatbotIdPromise ??= (async () => {
+    const { items = [] } = await api.listChatbots(CONNECT_SECRET_KEY);
+    const existing = items.find(
+      (b) => b.name === PALM_CHATBOT_NAME && b.status !== "disabled",
+    );
+    if (existing?.id) return existing.id;
+    const created = await api.createChatbot(
+      {
+        name: PALM_CHATBOT_NAME,
+        custom_instructions: PALM_CHATBOT_INSTRUCTIONS,
+      },
+      CONNECT_SECRET_KEY,
+    );
+    return created.id;
+  })().catch((err) => {
+    palmChatbotIdPromise = null;
+    throw err;
+  });
+  return palmChatbotIdPromise;
+}
+
+app.post(
+  "/api/palm/chat",
+  route(async (req, res) => {
+    if (USE_MOCK) {
+      res
+        .status(501)
+        .json({ error: "Chatbot API is not available in mock mode." });
+      return;
+    }
+    const messages = req.body?.messages;
+    const invalid = chatPayloadError(messages);
+    if (invalid) {
+      res.status(400).json({ error: invalid });
+      return;
+    }
+    const id = await ensurePalmChatbotId();
+    res.json(await api.chatWithChatbot(id, messages, CONNECT_SECRET_KEY));
+  }),
+);
+
 // POST /api/chat
 // Request: { messages: [...] } (OpenAI chat format).
 // Returns: the OpenAI-compatible chat-completion JSON from the configured endpoint.

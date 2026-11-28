@@ -76,6 +76,7 @@ body {
   z-index: 2;
   pointer-events: none;
   overflow: hidden;
+  perspective: 900px;
 }
 
 /* Fixed fallback / non-AR mode: centered full-viewport presenter */
@@ -101,6 +102,7 @@ body {
   width: var(--rig-width);
   height: var(--rig-height);
   transform-origin: 50% 85%;
+  transform-style: preserve-3d;
   will-change: transform, opacity;
   opacity: 0;
   transition: opacity 300ms ease;
@@ -110,11 +112,34 @@ body {
   opacity: 1;
 }
 
+/* Soft contact shadow under the avatar's feet for grounded 3D depth on the palm */
+.palm-shadow {
+  position: absolute;
+  left: 50%;
+  bottom: 12%;
+  width: 46%;
+  height: 11%;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(0, 0, 0, 0.52) 0%,
+    rgba(0, 0, 0, 0.22) 48%,
+    rgba(0, 0, 0, 0) 74%
+  );
+  filter: blur(4px);
+  pointer-events: none;
+  z-index: 0;
+}
+
 sv-presenter {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   height: 100%;
   background: transparent;
+  filter: drop-shadow(0 14px 18px rgba(0, 0, 0, 0.32));
 }
 
 /* ── Palm guide ─────────────────────────────────────────────────────────── */
