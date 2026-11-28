@@ -25,9 +25,6 @@ const palmGuide = document.getElementById("palm-guide");
 const toastEl = document.getElementById("toast");
 
 const topActions = document.getElementById("top-actions");
-const langBtn = /** @type {HTMLButtonElement} */ (
-  document.getElementById("lang-btn")
-);
 const calibrateBtn = /** @type {HTMLButtonElement} */ (
   document.getElementById("calibrate-btn")
 );
@@ -111,7 +108,44 @@ let isSpeaking = false;
 let liveVoiceEnabled = false;
 let isListening = false;
 let resumeMicTimer = null;
-let speechLang = "ja-JP"; // toggles between "ja-JP" and "en-US"
+const isJaUi = (navigator.language || "").toLowerCase().startsWith("ja");
+const UI = isJaUi
+  ? {
+      title: "手のひらアシスタント",
+      desc: "手のひらをかざして、そのまま話しかけてください。",
+      readyBtn: "タップして開始",
+      hint: "映像は端末内のみで処理されます",
+      placeholder: "話しかけるか入力…",
+      listening: "聞いています…",
+      transcribing: "音声を認識中…",
+      thinking: "考え中…",
+      guide: "手のひらをカメラに向けてください",
+    }
+  : {
+      title: "Palm Companion",
+      desc: "Hold up your palm and just start talking.",
+      readyBtn: "Tap to Start",
+      hint: "Camera is processed locally on your device",
+      placeholder: "Speak or type…",
+      listening: "Listening…",
+      transcribing: "Transcribing…",
+      thinking: "Thinking…",
+      guide: "Show your palm to the camera",
+    };
+
+// Apply UI language on load (Japanese for ja* devices, English otherwise)
+document.documentElement.lang = isJaUi ? "ja" : "en";
+const startTitleEl = document.querySelector(".start-title");
+const startDescEl = document.querySelector(".start-desc");
+const startHintEl = document.getElementById("start-hint");
+const guideLabelEl = document.querySelector("#palm-guide p");
+if (startTitleEl) startTitleEl.textContent = UI.title;
+if (startDescEl) startDescEl.textContent = UI.desc;
+if (startHintEl) startHintEl.textContent = UI.hint;
+if (guideLabelEl) guideLabelEl.textContent = UI.guide;
+chatInput.placeholder = UI.placeholder;
+
+let speechLang = isJaUi ? "ja-JP" : "en-US"; // auto-follows spoken language
 
 // Camera, AR & calibration state
 let cameraStream = null;
@@ -252,18 +286,15 @@ function syncControls() {
   if (isListening) {
     voicePill.hidden = false;
     voicePill.className = "voice-pill is-recording";
-    voicePillLabel.textContent =
-      speechLang === "en-US" ? "Listening…" : "聞いています…";
+    voicePillLabel.textContent = UI.listening;
   } else if (isTranscribing) {
     voicePill.hidden = false;
     voicePill.className = "voice-pill is-processing";
-    voicePillLabel.textContent =
-      speechLang === "en-US" ? "Transcribing…" : "音声を認識中…";
+    voicePillLabel.textContent = UI.transcribing;
   } else if (isAwaitingReply) {
     voicePill.hidden = false;
     voicePill.className = "voice-pill is-processing";
-    voicePillLabel.textContent =
-      speechLang === "en-US" ? "Thinking…" : "考え中…";
+    voicePillLabel.textContent = UI.thinking;
   } else {
     voicePill.hidden = true;
     voicePill.className = "voice-pill";
@@ -783,7 +814,7 @@ function attachPresenterListeners(el) {
         isLaunching = false;
         startOverlay.hidden = false;
         startBtn.disabled = false;
-        startBtn.textContent = "もう一度試す";
+        startBtn.textContent = isJaUi ? "もう一度試す" : "Try Again";
         startHint.textContent = message
           ? `エラー: ${message}`
           : "起動に失敗しました。もう一度タップしてください。";
@@ -823,7 +854,7 @@ function attachPresenterListeners(el) {
     if (el !== presenter) return;
     startOverlay.hidden = false;
     startBtn.disabled = false;
-    startBtn.textContent = "タップして開始";
+    startBtn.textContent = UI.readyBtn;
     startHint.textContent = "APIキーが拒否されました。設定を確認してください。";
   });
 }
@@ -873,7 +904,7 @@ function endSession() {
 
   startOverlay.hidden = false;
   startBtn.disabled = false;
-  startBtn.textContent = "もう一度開始";
+  startBtn.textContent = isJaUi ? "もう一度開始" : "Start Again";
   startHint.textContent = "セッションを停止しました";
 }
 
@@ -1297,7 +1328,7 @@ micBtn.addEventListener("click", async () => {
   syncControls();
 });
 
-// ── Language (JA / EN) ─────────────────────────────────────────────────────
+// ── Language (auto-detect spoken language) ─────────────────────────────────
 
 function detectLang(text) {
   if (/[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]/.test(text)) return "ja-JP";
@@ -1307,16 +1338,7 @@ function detectLang(text) {
 
 function setSpeechLang(lang) {
   speechLang = lang;
-  const isEn = lang === "en-US";
-  langBtn.textContent = isEn ? "EN" : "JA";
-  chatInput.placeholder = isEn ? "Speak or type…" : "話しかけるか入力…";
 }
-
-langBtn.addEventListener("click", () => {
-  setSpeechLang(speechLang === "ja-JP" ? "en-US" : "ja-JP");
-  const isEn = speechLang === "en-US";
-  showToast(isEn ? "English" : "日本語");
-});
 
 // ── Target resolution ──────────────────────────────────────────────────────
 
@@ -1368,7 +1390,7 @@ startBtn.addEventListener("click", async () => {
   }
   isLaunching = true;
   startBtn.disabled = true;
-  startBtn.textContent = "起動中…";
+  startBtn.textContent = isJaUi ? "起動中…" : "Starting…";
 
   try {
     await presenter.resumeAudioPlayback?.();
@@ -1394,7 +1416,7 @@ startBtn.addEventListener("click", async () => {
     console.error("[Palm] Launch failed:", err);
     isLaunching = false;
     startBtn.disabled = false;
-    startBtn.textContent = "もう一度試す";
+    startBtn.textContent = isJaUi ? "もう一度試す" : "Try Again";
     startHint.textContent = `起動エラー: ${err.message}`;
   }
 });
@@ -1421,7 +1443,7 @@ async function bootstrap() {
     }
 
     startBtn.disabled = false;
-    startBtn.textContent = "タップして開始";
+    startBtn.textContent = UI.readyBtn;
   } catch (err) {
     console.error("[Palm] Bootstrap failed:", err);
     startBtn.disabled = true;
