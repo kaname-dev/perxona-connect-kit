@@ -725,11 +725,7 @@ function attachOrientationListener() {
         deviceBetaDeg = e.beta;
       }
       if (placementMode === "surface") {
-        // Sensor data may arrive after entering fixed mode: anchor on first sample
-        if (surfaceAnchorGyro.alpha === null && deviceAlphaDeg !== null) {
-          captureSurfaceGyroAnchor();
-        }
-        if (!isHoldingAvatar) renderSurfaceAvatar();
+        // Orientation roll is still tracked; spatial anchor uses visual optical flow
       }
     });
     orientationListening = true;
@@ -791,7 +787,12 @@ function startTrackingLoop() {
 
   const tick = (now) => {
     trackingRafId = requestAnimationFrame(tick);
-    if (placementMode === "surface") return;
+    if (placementMode === "surface") {
+      if (cameraVideo.readyState >= 2) {
+        updateSurfaceOpticalFlow();
+      }
+      return;
+    }
     if (!arTrackingEnabled || !handLandmarker || cameraVideo.readyState < 2) {
       return;
     }
@@ -1603,30 +1604,89 @@ async function bootstrap() {
   }
 }
 
-// ── Surface Placement Mode (Desk / Table, Hold-to-Move + Depth) ────────────
+// ── Surface Placement Mode (Visual Optical-Flow Spatial Anchor + Hold-to-Move) ──
 
 let placementMode = "palm"; // "palm" | "surface"
 let surfacePos = { x: 0.5, y: 0.64 };
-let surfaceAnchorGyro = { alpha: null, beta: null };
 let surfaceUserScale = 1.0;
-
-function angleDiffDeg(a, b) {
-  let d = ((a - b + 540) % 360) - 180;
-  return d;
-}
-
-function captureSurfaceGyroAnchor() {
-  surfaceAnchorGyro = {
-    alpha: deviceAlphaDeg,
-    beta: deviceBetaDeg,
-  };
-}
 let isHoldingAvatar = false;
 let holdTimer = null;
 let holdPointerId = null;
 const activePointers = new Map();
 let pinchStartDist = 0;
 let pinchStartScale = 1.0;
+
+// Lightweight optical flow (64x48) to anchor avatar to real-world background
+const FLOW_W = 64;
+const FLOW_H = 48;
+const flowCanvas = document.createElement("canvas");
+flowCanvas.width = FLOW_W;
+flowCanvas.height = FLOW_H;
+const flowCtx = flowCanvas.getContext("2d", { willReadFrequently: true });
+let prevLuma = null;
+let surfaceFlowOffset = { x: 0, y: 0 };
+
+function resetOpticalFlow() {
+  prevLuma = null;
+  surfaceFlowOffset = { x: 0, y: 0 };
+}
+
+function updateSurfaceOpticalFlow() {
+  if (!flowCtx || isHoldingAvatar) {
+    prevLuma = null;
+    return;
+  }
+  flowCtx.drawImage(cameraVideo, 0, 0, FLOW_W, FLOW_H);
+  const data = flowCtx.getImageData(0, 0, FLOW_W, FLOW_H).data;
+  const luma = new Uint8Array(FLOW_W * FLOW_H);
+  for (let i = 0, j = 0; i < luma.length; i++, j += 4) {
+    luma[i] = (data[j] * 77 + data[j + 1] * 150 + data[j + 2] * 29) >> 8;
+  }
+
+  if (prevLuma) {
+    // Block-match central region (x: 16..48, y: 12..36) within +/- 6px search
+    const SEARCH = 6;
+    const X0 = 16;
+    const X1 = 48;
+    const Y0 = 12;
+    const Y1 = 36;
+    let bestDx = 0;
+    let bestDy = 0;
+    let bestSad = Infinity;
+    let zeroSad = 0;
+
+    for (let dy = -SEARCH; dy <= SEARCH; dy++) {
+      for (let dx = -SEARCH; dx <= SEARCH; dx++) {
+        let sad = 0;
+        for (let y = Y0; y < Y1; y += 2) {
+          const prevRow = y * FLOW_W;
+          const curRow = (y + dy) * FLOW_W + dx;
+          for (let x = X0; x < X1; x += 2) {
+            sad += Math.abs(prevLuma[prevRow + x] - luma[curRow + x]);
+          }
+        }
+        if (dx === 0 && dy === 0) zeroSad = sad;
+        if (sad < bestSad) {
+          bestSad = sad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+
+    // Apply shift only if match is meaningfully better than zero motion
+    if ((bestDx !== 0 || bestDy !== 0) && bestSad < zeroSad * 0.92) {
+      const rect = stage.getBoundingClientRect();
+      const mirrored = currentFacingMode === "user";
+      const dxPx = (bestDx / FLOW_W) * rect.width * (mirrored ? -1 : 1);
+      const dyPx = (bestDy / FLOW_H) * rect.height;
+      surfaceFlowOffset.x += dxPx;
+      surfaceFlowOffset.y += dyPx;
+      renderSurfaceAvatar();
+    }
+  }
+  prevLuma = luma;
+}
 
 function computeDepthScale() {
   // Higher on screen = farther away (smaller); lower = closer (larger)
@@ -1637,25 +1697,8 @@ function computeDepthScale() {
 
 function renderSurfaceAvatar() {
   const rect = stage.getBoundingClientRect();
-  let gyroOffsetX = 0;
-  let gyroOffsetY = 0;
-  if (
-    surfaceAnchorGyro.alpha !== null &&
-    deviceAlphaDeg !== null &&
-    surfaceAnchorGyro.beta !== null &&
-    deviceBetaDeg !== null
-  ) {
-    // Camera ~55 deg FOV: turning phone right (alpha decreases) moves anchored avatar left
-    const dYaw = angleDiffDeg(deviceAlphaDeg, surfaceAnchorGyro.alpha);
-    const dPitch = deviceBetaDeg - surfaceAnchorGyro.beta;
-    const pxPerDegX = rect.width / 52;
-    const pxPerDegY = rect.height / 68;
-    gyroOffsetX = -dYaw * pxPerDegX;
-    gyroOffsetY = -dPitch * pxPerDegY;
-  }
-
-  const x = rect.width * surfacePos.x + gyroOffsetX;
-  const y = rect.height * surfacePos.y + gyroOffsetY;
+  const x = rect.width * surfacePos.x + surfaceFlowOffset.x;
+  const y = rect.height * surfacePos.y + surfaceFlowOffset.y;
   const scale = computeDepthScale();
   const tx = x - RIG_ANCHOR_X;
   const ty = y - RIG_ANCHOR_Y;
@@ -1675,7 +1718,7 @@ function setPlacementMode(mode, silent = false) {
   if (isSurface) {
     surfacePos = { x: 0.5, y: 0.64 };
     surfaceUserScale = 1.0;
-    captureSurfaceGyroAnchor();
+    resetOpticalFlow();
     avatarLayer.classList.add("is-ar");
     avatarLayer.classList.remove("is-fixed");
     applyDefault3DOrbit();
@@ -1683,11 +1726,12 @@ function setPlacementMode(mode, silent = false) {
     if (!silent) {
       showToast(
         isJaUi
-          ? "固定モード：アバターを長押しで移動（上下で奥行き変化）"
-          : "Fixed mode: hold avatar to move (up/down adjusts depth)",
+          ? "空間固定モード：アバターを長押しで移動（上下で奥行き変化）"
+          : "Spatial anchor mode: hold avatar to move (up/down adjusts depth)",
       );
     }
   } else if (arTrackingEnabled) {
+    resetOpticalFlow();
     palmVisible = false;
     avatarRig.classList.remove("is-visible", "is-holding");
     palmGuide.hidden = false;
@@ -1699,22 +1743,8 @@ function setPlacementMode(mode, silent = false) {
 }
 
 placeBtn.addEventListener("click", () => {
-  // Also a user gesture: retry motion permission if it was not granted at start
-  const motionPromise = requestOrientationAccess();
   const nextMode = placementMode === "palm" ? "surface" : "palm";
   setPlacementMode(nextMode);
-  if (nextMode === "surface") {
-    motionPromise.then((ok) => {
-      if (!ok && placementMode === "surface") {
-        showToast(
-          isJaUi
-            ? "モーションセンサーが使えません。ドラッグで位置を調整してください"
-            : "Motion sensor unavailable. Drag to position the avatar.",
-          3000,
-        );
-      }
-    });
-  }
 });
 
 function updateSurfaceFromPointer(ev) {
@@ -1722,7 +1752,7 @@ function updateSurfaceFromPointer(ev) {
   const rect = stage.getBoundingClientRect();
   surfacePos.x = clamp((ev.clientX - rect.left) / rect.width, 0.12, 0.88);
   surfacePos.y = clamp((ev.clientY - rect.top) / rect.height, 0.22, 0.86);
-  captureSurfaceGyroAnchor();
+  resetOpticalFlow();
   renderSurfaceAvatar();
 }
 
