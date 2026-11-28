@@ -237,10 +237,33 @@ function syncControls() {
 
 function setSpeaking(speaking) {
   isSpeaking = speaking;
+  if (!speaking) {
+    clearSpeakFailsafe();
+    // Hand the audio session back to the OS so the mic can capture again
+    setAudioSessionType("auto");
+  }
   syncControls();
   if (!speaking && liveVoiceEnabled && presenterReady && !isAwaitingReply) {
     scheduleMicResume(350);
   }
+}
+
+// If ALL_PERFORMANCE_FINISHED never arrives, release the speaking lock anyway
+// so the mic (and the Send button) can never stay stuck off.
+let speakFailsafeTimer = null;
+function clearSpeakFailsafe() {
+  if (speakFailsafeTimer) {
+    clearTimeout(speakFailsafeTimer);
+    speakFailsafeTimer = null;
+  }
+}
+function armSpeakFailsafe(text) {
+  clearSpeakFailsafe();
+  const ms = clamp(2000 + text.length * 280, 4000, 30000);
+  speakFailsafeTimer = setTimeout(() => {
+    speakFailsafeTimer = null;
+    if (isSpeaking) setSpeaking(false);
+  }, ms);
 }
 
 function setAwaitingReply(awaiting) {
@@ -845,7 +868,10 @@ async function speak(text, tone = inferEmotion(text)) {
         const audioBuf = await fetchElevenLabsAudio(trimmed);
         setAudioSessionType("playback");
         const result = await presenter.presentWithAudio(audioBuf, trimmed, tone);
-        if (result?.success) return true;
+        if (result?.success) {
+          armSpeakFailsafe(trimmed);
+          return true;
+        }
       } catch (ttsErr) {
         console.warn("[Palm] ElevenLabs fallback to present():", ttsErr);
       }
@@ -860,6 +886,7 @@ async function speak(text, tone = inferEmotion(text)) {
       );
       return false;
     }
+    armSpeakFailsafe(trimmed);
     return true;
   } catch (err) {
     console.error("[Palm] speak() threw:", err);
@@ -972,12 +999,28 @@ function startListening() {
   }
   try {
     recognition.lang = speechLang;
-    setAudioSessionType("play-and-record");
     recognition.start();
   } catch {
-    // Already started or requires user tap on strict iOS policy
+    // Already started (InvalidStateError) — the watchdog retries later
   }
 }
+
+// Safety net: whenever live mode is ON and nothing is busy, make sure the mic is
+// listening. Covers any missed event (end/error/ALL_PERFORMANCE_FINISHED) so the
+// mic never stays off by accident.
+setInterval(() => {
+  if (
+    liveVoiceEnabled &&
+    presenterReady &&
+    !isListening &&
+    !isSpeaking &&
+    !isAwaitingReply &&
+    !resumeMicTimer &&
+    !document.hidden
+  ) {
+    startListening();
+  }
+}, 1500);
 
 function pauseListening(immediate = false) {
   if (!recognition || !isListening) return;
@@ -1043,11 +1086,16 @@ if (SpeechRecognitionCtor) {
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
       liveVoiceEnabled = false;
       syncControls();
+      showToast("マイクの許可がありません（設定をご確認ください）", 3000);
       return;
     }
-    // Transient errors (no-speech, aborted) -> keep live mode listening
+    // "aborted" is our own stop; everything else is shown once so it can be diagnosed
+    if (event.error !== "aborted" && event.error !== "no-speech") {
+      showToast(`マイク: ${event.error}`, 2000);
+    }
+    // Transient errors (no-speech, network, audio-capture) -> keep live mode listening
     if (liveVoiceEnabled && !isSpeaking && !isAwaitingReply) {
-      scheduleMicResume(500);
+      scheduleMicResume(800);
     }
   });
 
